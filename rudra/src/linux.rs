@@ -53,6 +53,10 @@
 //! размер не меняет, диапазон за концом файла — `EOPNOTSUPP`. `PUNCH_HOLE`
 //! вместе с `KEEP_SIZE` зануляет байты внутри файла и размер не меняет.
 //! Другой режим — `EOPNOTSUPP`.
+//! `sendfile` копирует байты читаемого файла в файл, канал, сокет или консоль.
+//! Без указателя смещения двигается позиция входа, с указателем — нет.
+//! Канал, сокет и каталог с указателем — `ESPIPE`. `O_APPEND` у файла-приёмника —
+//! `EINVAL`. Из каталога, канала и сокета байты не читаются.
 //! `F_SETFL` хранит `O_APPEND` у файла и `O_NONBLOCK` у описания. Чужой бит —
 //! `EINVAL` до поиска fd. `O_APPEND` на канале, сокете, консоли, каталоге и
 //! epoll — `EINVAL`. Канал с `O_NONBLOCK` отдаёт `EAGAIN`, когда читать нечего
@@ -755,6 +759,8 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         // pread64/pwrite64: смещение целиком в r10 (arg4). r8 — это arg5, не позиция.
         17 => sys_pread(a1, a2, a3, a4),
         18 => sys_pwrite(a1, a2, a3, a4),
+        // sendfile64: (out, in, off*, count). NULL — двигать смещение входа.
+        40 => sys_sendfile(a1, a2, a3, a4),
         19 => sys_rwv(a1, a2, a3, false),
         20 => sys_rwv(a1, a2, a3, true),
         21 | 439 => {
@@ -3125,6 +3131,461 @@ fn seed_dirty(name: &str, dirty: &mut Option<Vec<u8>>) -> Result<(), u64> {
     };
     *dirty = Some(seeded);
     Ok(())
+}
+
+/// Откуда `sendfile` читает. Обычный файл умеет и смещение, и `pread`.
+/// Каталог ищется, но байтов файла у него нет. Канал, сокет и консоль
+/// читаются потоком: указатель смещения для них — `ESPIPE`.
+enum SendIn {
+    File { name: String, pos: u64 },
+    Dir,
+    Stream,
+}
+
+enum SendOut {
+    File { append: bool },
+    Pipe(usize),
+    Console,
+    Udp(usize),
+    Udp6(usize),
+    Tcp(usize),
+    Tcp6(usize),
+    Nl(usize),
+}
+
+enum SendIo {
+    Pipe(usize),
+    Console,
+    Udp(usize),
+    Udp6(usize),
+    Tcp(usize),
+    Tcp6(usize),
+    Nl(usize),
+}
+
+struct SendDefer {
+    bytes: Vec<u8>,
+    kind: SendIo,
+    in_which: usize,
+    in_fd: u64,
+    name: String,
+    in_pos: u64,
+}
+
+enum SendPlan {
+    /// Копия уже легла в файл, либо копировать нечего. `off_after` —
+    /// новое явное смещение, если указатель был.
+    Done { n: u64, off_after: Option<i64> },
+    /// Байты прочитаны, приёмник может ждать. Смещение входа ещё не сдвинуто.
+    Defer(SendDefer),
+}
+
+fn classify_send_in(slot: &Fd) -> Result<SendIn, u64> {
+    match slot {
+        Fd::File { accmode: 1, .. } => Err(EBADF),
+        Fd::File { name, offset, .. } => Ok(SendIn::File {
+            name: name.clone(),
+            pos: *offset,
+        }),
+        Fd::Dir { .. } => Ok(SendIn::Dir),
+        Fd::Pipe { writable: false, .. } | Fd::Console { writable: false, .. } => Ok(SendIn::Stream),
+        Fd::Udp { .. } | Fd::Tcp { .. } | Fd::Udp6 { .. } | Fd::Tcp6 { .. } | Fd::Nl { .. } => {
+            Ok(SendIn::Stream)
+        }
+        _ => Err(EBADF),
+    }
+}
+
+fn classify_send_out(slot: &Fd) -> Result<SendOut, u64> {
+    match slot {
+        Fd::File { accmode: 0, .. } => Err(EBADF),
+        Fd::File { append, .. } => Ok(SendOut::File { append: *append }),
+        Fd::Pipe { id, writable: true } => Ok(SendOut::Pipe(*id)),
+        Fd::Console { writable: true, .. } => Ok(SendOut::Console),
+        Fd::Udp { id } => Ok(SendOut::Udp(*id)),
+        Fd::Udp6 { id } => Ok(SendOut::Udp6(*id)),
+        Fd::Tcp { id } => Ok(SendOut::Tcp(*id)),
+        Fd::Tcp6 { id } => Ok(SendOut::Tcp6(*id)),
+        Fd::Nl { id } => Ok(SendOut::Nl(*id)),
+        _ => Err(EBADF),
+    }
+}
+
+fn send_range_ok(pos: i64, count: u64) -> Result<(), u64> {
+    if pos < 0 || count > i64::MAX as u64 {
+        return Err(EINVAL);
+    }
+    if pos.checked_add(count as i64).is_none() {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// Кусок файла: грязный образ, если он есть, иначе хранилище. Дыра читается
+/// нулями. Больше 1 МиБ за один вызов не забираем — хвост дочитает следующий.
+fn send_file_slice(name: &str, dirty: &Option<Vec<u8>>, pos: u64, count: u64) -> Vec<u8> {
+    let want = count.min(DIRTY_CAP as u64) as usize;
+    if want == 0 {
+        return Vec::new();
+    }
+    if let Some(data) = dirty {
+        if pos as usize >= data.len() {
+            return Vec::new();
+        }
+        let n = (data.len() - pos as usize).min(want);
+        return data[pos as usize..pos as usize + n].to_vec();
+    }
+    let size = crate::fs::size_of(name);
+    if size <= 0 || pos >= size as u64 {
+        return Vec::new();
+    }
+    let n = ((size as u64 - pos) as usize).min(want);
+    let mut buf = alloc::vec![0u8; n];
+    let got = crate::fs::read_at(name, pos, &mut buf);
+    if got <= 0 {
+        return Vec::new();
+    }
+    buf.truncate(got as usize);
+    buf
+}
+
+fn read_send_slice(tables: &[&mut Fds], which: usize, fd: u64, pos: u64, count: u64) -> Vec<u8> {
+    match tables
+        .get(which)
+        .and_then(|t| t.get(fd as usize))
+        .and_then(|s| s.as_ref())
+    {
+        Some(Fd::File { name, dirty, .. }) => send_file_slice(name, dirty, pos, count),
+        _ => Vec::new(),
+    }
+}
+
+/// Запись в грязный образ, как `write`, но без `O_APPEND`: его `sendfile`
+/// отвергает раньше. Позиция за 1 МиБ — `EFBIG`, файл не меняется.
+fn write_send_file(slot: &mut Fd, bytes: &[u8]) -> Result<usize, u64> {
+    let (name, pos) = match slot {
+        Fd::File {
+            name,
+            offset,
+            accmode,
+            ..
+        } if *accmode != 0 => (name.clone(), *offset as usize),
+        _ => return Err(EBADF),
+    };
+    if pos >= DIRTY_CAP {
+        return Err(EFBIG);
+    }
+    let Fd::File { dirty, offset, .. } = slot else {
+        return Err(EBADF);
+    };
+    if let Err(e) = seed_dirty(&name, dirty) {
+        return Err(e);
+    }
+    let data = dirty.as_mut().unwrap();
+    let n = bytes.len().min(DIRTY_CAP - pos);
+    if n == 0 {
+        return Err(EFBIG);
+    }
+    let end = pos + n;
+    if data.len() < end {
+        data.resize(end, 0);
+    }
+    data[pos..end].copy_from_slice(&bytes[..n]);
+    *offset += n as u64;
+    Ok(n)
+}
+
+fn bump_send_offset(fds: &mut Fds, fd: u64, name: &str, in_pos: u64, n: usize) {
+    if n == 0 {
+        return;
+    }
+    if let Some(Fd::File {
+        name: cur, offset, ..
+    }) = fds.get_mut(fd as usize).and_then(|s| s.as_mut())
+    {
+        if cur == name && *offset == in_pos {
+            *offset += n as u64;
+        }
+    }
+}
+
+fn send_tcp_slice(id: usize, bytes: &[u8], v6: bool) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let nonblock = if v6 {
+        crate::net6::tcp_nonblock(id)
+    } else {
+        crate::net::tcp_nonblock(id)
+    };
+    let again = if v6 {
+        crate::net6::EAGAIN
+    } else {
+        crate::net::EAGAIN
+    };
+    let mut off = 0usize;
+    loop {
+        let r = if v6 {
+            crate::net6::tcp_send(id, &bytes[off..])
+        } else {
+            crate::net::tcp_send(id, &bytes[off..])
+        };
+        match r {
+            Ok(0) => return off as u64,
+            Ok(n) => {
+                off += n;
+                if off == bytes.len() {
+                    return off as u64;
+                }
+            }
+            Err(e) if e == again && !nonblock => {
+                if crate::signal::pending_interrupts() && !crate::signal::keep_waiting() {
+                    return if off > 0 { off as u64 } else { EINTR };
+                }
+                x86_64::instructions::hlt();
+            }
+            Err(e) => return if off > 0 { off as u64 } else { neg_err(e) },
+        }
+    }
+}
+
+fn perform_send(kind: &SendIo, bytes: &[u8]) -> u64 {
+    match kind {
+        SendIo::Pipe(id) => pipe_write(*id, bytes),
+        SendIo::Console => console_write(bytes),
+        SendIo::Udp(id) => match crate::net::udp_send(*id, bytes, None) {
+            Ok(n) => n as u64,
+            Err(e) => neg_err(e),
+        },
+        SendIo::Udp6(id) => match crate::net6::udp_send(*id, bytes, None) {
+            Ok(n) => n as u64,
+            Err(e) => neg_err(e),
+        },
+        SendIo::Tcp(id) => send_tcp_slice(*id, bytes, false),
+        SendIo::Tcp6(id) => send_tcp_slice(*id, bytes, true),
+        SendIo::Nl(id) => match crate::netlink::send(*id, bytes, None) {
+            Ok(n) => n as u64,
+            Err(e) => neg_err(e),
+        },
+    }
+}
+
+fn slot_of<'a>(tables: &'a [&mut Fds], which: usize, fd: u64) -> Result<&'a Fd, u64> {
+    tables
+        .get(which)
+        .and_then(|t| t.get(fd as usize))
+        .and_then(|s| s.as_ref())
+        .ok_or(EBADF)
+}
+
+/// Разобрать вызов. Файл-приёмник заполняется здесь. Канал и сокет
+/// возвращаются наружу: их запись может ждать, а таблицу fd держать нельзя.
+fn sendfile_plan(
+    tables: &mut [&mut Fds],
+    out_which: usize,
+    out_fd: u64,
+    in_which: usize,
+    in_fd: u64,
+    start: Option<i64>,
+    count: u64,
+) -> Result<SendPlan, u64> {
+    let in_kind = classify_send_in(slot_of(tables, in_which, in_fd)?)?;
+    let pread = matches!(in_kind, SendIn::File { .. });
+    let seek = matches!(in_kind, SendIn::File { .. } | SendIn::Dir);
+    if start.is_some() && !pread {
+        return Err(ESPIPE);
+    }
+    if start.is_some_and(|p| p < 0) {
+        return Err(EINVAL);
+    }
+    let pos = match &in_kind {
+        SendIn::File { pos, .. } => match start {
+            Some(p) => p,
+            None if *pos > i64::MAX as u64 => return Err(EINVAL),
+            None => *pos as i64,
+        },
+        SendIn::Dir | SendIn::Stream => 0,
+    };
+    send_range_ok(pos, count)?;
+    let out_kind = classify_send_out(slot_of(tables, out_which, out_fd)?)?;
+    if matches!(out_kind, SendOut::File { append: true }) {
+        return Err(EINVAL);
+    }
+    if count == 0 {
+        if matches!(out_kind, SendOut::File { .. }) && !seek {
+            return Err(EINVAL);
+        }
+        return Ok(SendPlan::Done {
+            n: 0,
+            off_after: start,
+        });
+    }
+    let SendIn::File { name, pos: in_pos } = in_kind else {
+        return Err(EINVAL);
+    };
+    let read_at = match start {
+        Some(p) => p as u64,
+        None => in_pos,
+    };
+    let bytes = read_send_slice(tables, in_which, in_fd, read_at, count);
+    if bytes.is_empty() {
+        return Ok(SendPlan::Done {
+            n: 0,
+            off_after: start,
+        });
+    }
+    let same = in_which == out_which && in_fd == out_fd;
+    match out_kind {
+        SendOut::File { .. } => {
+            let n = {
+                let Some(slot) = tables
+                    .get_mut(out_which)
+                    .and_then(|t| t.get_mut(out_fd as usize))
+                    .and_then(|s| s.as_mut())
+                else {
+                    return Err(EBADF);
+                };
+                write_send_file(slot, &bytes)?
+            };
+            if !same && start.is_none() {
+                if let Some(table) = tables.get_mut(in_which) {
+                    bump_send_offset(table, in_fd, &name, read_at, n);
+                }
+            }
+            Ok(SendPlan::Done {
+                n: n as u64,
+                off_after: start.map(|p| p + n as i64),
+            })
+        }
+        SendOut::Pipe(id) => Ok(plan_defer(bytes, SendIo::Pipe(id), in_which, in_fd, name, read_at)),
+        SendOut::Console => Ok(plan_defer(bytes, SendIo::Console, in_which, in_fd, name, read_at)),
+        SendOut::Udp(id) => Ok(plan_defer(bytes, SendIo::Udp(id), in_which, in_fd, name, read_at)),
+        SendOut::Udp6(id) => Ok(plan_defer(bytes, SendIo::Udp6(id), in_which, in_fd, name, read_at)),
+        SendOut::Tcp(id) => Ok(plan_defer(bytes, SendIo::Tcp(id), in_which, in_fd, name, read_at)),
+        SendOut::Tcp6(id) => Ok(plan_defer(bytes, SendIo::Tcp6(id), in_which, in_fd, name, read_at)),
+        SendOut::Nl(id) => Ok(plan_defer(bytes, SendIo::Nl(id), in_which, in_fd, name, read_at)),
+    }
+}
+
+fn plan_defer(
+    bytes: Vec<u8>,
+    kind: SendIo,
+    in_which: usize,
+    in_fd: u64,
+    name: String,
+    in_pos: u64,
+) -> SendPlan {
+    SendPlan::Defer(SendDefer {
+        bytes,
+        kind,
+        in_which,
+        in_fd,
+        name,
+        in_pos,
+    })
+}
+
+fn finish_send_defer(tables: &mut [&mut Fds], job: SendDefer, explicit: bool) -> (u64, Option<i64>) {
+    let n = perform_send(&job.kind, &job.bytes);
+    if (n as i64) < 0 {
+        return (n, None);
+    }
+    if !explicit && n > 0 {
+        if let Some(table) = tables.get_mut(job.in_which) {
+            bump_send_offset(table, job.in_fd, &job.name, job.in_pos, n as usize);
+        }
+    }
+    let off = if explicit && n > 0 {
+        Some(job.in_pos as i64 + n as i64)
+    } else if explicit {
+        Some(job.in_pos as i64)
+    } else {
+        None
+    };
+    (n, off)
+}
+
+/// `sendfile` по уже взятым таблицам. `in_off` — явное смещение: позиция
+/// fd входа не двигается, сюда пишется место после последнего прочитанного
+/// байта. Замки `flock` и `fcntl` не смотрятся. Системный вызов сам берёт
+/// лок таблицы и не держит его, пока канал или сокет ждёт.
+#[cfg(test)]
+pub(crate) fn sendfile_fds(
+    tables: &mut [&mut Fds],
+    out_which: usize,
+    out_fd: u64,
+    in_which: usize,
+    in_fd: u64,
+    mut in_off: Option<&mut i64>,
+    count: u64,
+) -> u64 {
+    let start = in_off.as_deref().copied();
+    match sendfile_plan(tables, out_which, out_fd, in_which, in_fd, start, count) {
+        Err(e) => e,
+        Ok(SendPlan::Done { n, off_after }) => {
+            if let (Some(slot), Some(pos)) = (in_off.as_mut(), off_after) {
+                **slot = pos;
+            }
+            n
+        }
+        Ok(SendPlan::Defer(job)) => {
+            let (n, off) = finish_send_defer(tables, job, start.is_some());
+            if (n as i64) >= 0 {
+                if let (Some(slot), Some(pos)) = (in_off.as_mut(), off) {
+                    **slot = pos;
+                }
+            }
+            n
+        }
+    }
+}
+
+/// Системный вызов 40. Без задачи — `EPERM`. Чужой указатель смещения —
+/// `EFAULT` раньше. Канал и сокет пишутся без лока таблицы: они могут ждать.
+fn sys_sendfile(out_fd: u64, in_fd: u64, off_ptr: u64, count: u64) -> u64 {
+    let mut user_off = None;
+    if off_ptr != 0 {
+        let mut raw = [0u8; 8];
+        if !u_read(off_ptr, &mut raw) {
+            return EFAULT;
+        }
+        user_off = Some(i64::from_le_bytes(raw));
+    }
+    let Some(mine) = task::with_current_task(|t| t.fds.clone()) else {
+        return EPERM;
+    };
+    let planned = {
+        let mut guard = mine.lock();
+        sendfile_plan(&mut [&mut guard], 0, out_fd, 0, in_fd, user_off, count)
+    };
+    let (n, off_after) = match planned {
+        Err(e) => return e,
+        Ok(SendPlan::Done { n, off_after }) => (n, off_after),
+        Ok(SendPlan::Defer(job)) => {
+            let explicit = user_off.is_some();
+            let in_fd = job.in_fd;
+            let name = job.name.clone();
+            let in_pos = job.in_pos;
+            // Таблицы нет: запись сокета не должна держать лок fd.
+            let (n, off) = {
+                let mut held: [&mut Fds; 0] = [];
+                finish_send_defer(&mut held, job, explicit)
+            };
+            if (n as i64) >= 0 && !explicit && n > 0 {
+                let mut guard = mine.lock();
+                bump_send_offset(&mut guard, in_fd, &name, in_pos, n as usize);
+            }
+            (n, off)
+        }
+    };
+    if (n as i64) >= 0 {
+        if let Some(pos) = off_after {
+            if off_ptr != 0 && !u_write(off_ptr, &pos.to_le_bytes()) {
+                return EFAULT;
+            }
+        }
+    }
+    n
 }
 
 fn sys_rwv(fd: u64, iov: u64, iovcnt: u64, write: bool) -> u64 {
@@ -5905,6 +6366,46 @@ mod tests {
         }
     }
 
+    fn file_append(name: &str) -> Fd {
+        Fd::File {
+            name: name.into(),
+            offset: 0,
+            accmode: 2,
+            append: true,
+            nonblock: false,
+            dirty: None,
+            ofd: fresh_ofd(),
+        }
+    }
+
+    fn file_with_dirty(name: &str, bytes: &[u8]) -> Fd {
+        Fd::File {
+            name: name.into(),
+            offset: 0,
+            accmode: 2,
+            append: false,
+            nonblock: false,
+            dirty: Some(bytes.to_vec()),
+            ofd: fresh_ofd(),
+        }
+    }
+
+    fn fd_off(fds: &Fds, fd: usize) -> u64 {
+        match fds.get(fd).and_then(|s| s.as_ref()) {
+            Some(Fd::File { offset, .. }) => *offset,
+            _ => u64::MAX,
+        }
+    }
+
+    fn fd_bytes(fds: &Fds, fd: usize) -> Vec<u8> {
+        match fds.get(fd).and_then(|s| s.as_ref()) {
+            Some(Fd::File {
+                dirty: Some(data), ..
+            }) => data.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     fn rec(kind: i16, whence: i16, start: i64, len: i64) -> RecLock {
         RecLock {
             l_type: kind,
@@ -6867,6 +7368,303 @@ mod tests {
         assert_eq!(fork_blocked, Err(EAGAIN));
         assert_eq!(after_child, Err(EAGAIN));
         assert_eq!(after_parent, Ok(RecAns::Placed));
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn sendfile_copies_a_regular_file() {
+        crate::serial_print!("test sendfile_copies_a_regular_file... ");
+        // Указатель смещения — аргумент пользователя. Без задачи номер не ищем.
+        let no_task = sys_sendfile(0, 0, 0, 0);
+        let no_task_huge = sys_sendfile(0, 0, 0, 1u64 << 63);
+
+        let wrote_in = crate::fs::write_canon("/sf-in", b"abcdef");
+        let wrote_out = crate::fs::write_canon("/sf-out", b"XYZW");
+        let wrote_same = crate::fs::write_canon("/sf-same", b"abcdef");
+        let wrote_self = crate::fs::write_canon("/sf-self", b"abcdef");
+        let wrote_gap = crate::fs::write_canon("/sf-gap", b"ab");
+        let wrote_store = crate::fs::write_canon("/sf-store", b"store");
+        let wrote_one = crate::fs::write_canon("/sf-one", b"Q");
+        let _ = crate::fs::write_canon("/sf-fromd", b"");
+        let _ = crate::fs::write_canon("/sf-big", b"");
+
+        let mut table = Fds::new(alloc::vec![
+            Some(file_at("/sf-in", 2, 0)),
+            Some(file_at("/sf-out", 2, 0)),
+            Some(file_at("/sf-in", 1, 0)),
+            Some(file_at("/sf-out", 0, 0)),
+            Some(file_append("/sf-out")),
+            Some(Fd::Dir {
+                prefix: "/".into(),
+                idx: 0,
+                nonblock: false,
+                ofd: fresh_ofd(),
+            }),
+            Some(file_at("/sf-same", 2, 0)),
+            Some(file_at("/sf-gap", 2, 4)),
+            Some(file_with_dirty("/sf-store", b"DIRTY")),
+            Some(file_at("/sf-big", 2, DIRTY_CAP as u64)),
+            Some(file_at("/sf-in", 2, 0)),
+            Some(file_at("/sf-self", 2, 4)),
+            Some(file_at("/sf-fromd", 2, 0)),
+            Some(file_at("/sf-one", 2, 0)),
+        ]);
+        let zero = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, None, 0);
+        let zero_in = fd_off(&table, 0);
+        let missing = sendfile_fds(&mut [&mut table], 0, 30, 0, 0, None, 2);
+        let write_only = sendfile_fds(&mut [&mut table], 0, 1, 0, 2, None, 2);
+        let read_only = sendfile_fds(&mut [&mut table], 0, 3, 0, 0, None, 2);
+        let append = sendfile_fds(&mut [&mut table], 0, 4, 0, 0, None, 2);
+        let append_dirty = fd_bytes(&table, 4);
+        let mut neg = -1i64;
+        let negative = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, Some(&mut neg), 2);
+        let huge = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, None, 1u64 << 63);
+        let mut overflow_at = i64::MAX;
+        let overflow = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, Some(&mut overflow_at), 2);
+        let mut dir_at = 0i64;
+        let dir_off = sendfile_fds(&mut [&mut table], 0, 1, 0, 5, Some(&mut dir_at), 1);
+        let dir_null = sendfile_fds(&mut [&mut table], 0, 1, 0, 5, None, 1);
+        let in_before = fd_off(&table, 0);
+        let first = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, None, 2);
+        let second = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, None, 2);
+        let mut at = 4i64;
+        let third = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, Some(&mut at), 2);
+        let in_after = fd_off(&table, 0);
+        let out_after = fd_off(&table, 1);
+        let out_bytes = fd_bytes(&table, 1);
+        let fourth = sendfile_fds(&mut [&mut table], 0, 1, 0, 0, Some(&mut at), 2);
+        let same = sendfile_fds(&mut [&mut table], 0, 6, 0, 6, None, 3);
+        let same_off = fd_off(&table, 6);
+        let same_bytes = fd_bytes(&table, 6);
+        let mut self_at = 1i64;
+        let crossed = sendfile_fds(&mut [&mut table], 0, 11, 0, 11, Some(&mut self_at), 2);
+        let crossed_off = fd_off(&table, 11);
+        let crossed_bytes = fd_bytes(&table, 11);
+        let gap = sendfile_fds(&mut [&mut table], 0, 7, 0, 10, None, 2);
+        let gap_bytes = fd_bytes(&table, 7);
+        let gap_off = fd_off(&table, 7);
+        let from_dirty = sendfile_fds(&mut [&mut table], 0, 12, 0, 8, None, 8);
+        let dirty_bytes = fd_bytes(&table, 12);
+        let big = sendfile_fds(&mut [&mut table], 0, 9, 0, 13, None, 1);
+        let one_off = fd_off(&table, 13);
+        let big_off = fd_off(&table, 9);
+        let big_bytes = fd_bytes(&table, 9);
+        let obj = table[1].take().unwrap();
+        let closed = finish_close(obj, 1, 0);
+        drop(table);
+
+        let uid = crate::net::udp_open(true);
+        let udp_ok = uid.is_ok();
+        let (udp_out, udp_in, udp_espipe, udp_off) = if let Ok(id) = uid {
+            let mut sock = Fds::new(alloc::vec![
+                Some(file_at("/sf-in", 2, 0)),
+                Some(Fd::Udp { id }),
+            ]);
+            let out = sendfile_fds(&mut [&mut sock], 0, 1, 0, 0, None, 2);
+            let inn = sendfile_fds(&mut [&mut sock], 0, 0, 0, 1, None, 2);
+            let mut at = 0i64;
+            let es = sendfile_fds(&mut [&mut sock], 0, 0, 0, 1, Some(&mut at), 1);
+            let off = fd_off(&sock, 0);
+            let obj = sock[1].take().unwrap();
+            let _ = finish_close(obj, 1, 0);
+            drop(sock);
+            (out, inn, es, off)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let eid = epoll_alloc();
+        let ep_ok = eid.is_ok();
+        let (ep_out, ep_in) = if let Ok(id) = eid {
+            let mut ep = Fds::new(alloc::vec![
+                Some(file_at("/sf-in", 2, 0)),
+                Some(Fd::Epoll { id }),
+            ]);
+            let out = sendfile_fds(&mut [&mut ep], 0, 1, 0, 0, None, 2);
+            let inn = sendfile_fds(&mut [&mut ep], 0, 0, 0, 1, None, 2);
+            let obj = ep[1].take().unwrap();
+            let _ = finish_close(obj, 1, 0);
+            drop(ep);
+            (out, inn)
+        } else {
+            (0, 0)
+        };
+
+        let stored = crate::fs::read_canon("/sf-out");
+        let source = crate::fs::read_canon("/sf-in");
+        let store_kept = crate::fs::read_canon("/sf-store");
+
+        assert_eq!(no_task, EPERM);
+        assert_eq!(no_task_huge, EPERM);
+        assert_eq!(wrote_in, Ok(6));
+        assert_eq!(wrote_out, Ok(4));
+        assert_eq!(wrote_same, Ok(6));
+        assert_eq!(wrote_self, Ok(6));
+        assert_eq!(wrote_gap, Ok(2));
+        assert_eq!(wrote_store, Ok(5));
+        assert_eq!(wrote_one, Ok(1));
+        assert_eq!(zero, 0);
+        assert_eq!(zero_in, 0);
+        assert_eq!(missing, EBADF);
+        assert_eq!(write_only, EBADF);
+        assert_eq!(read_only, EBADF);
+        assert_eq!(append, EINVAL);
+        assert!(append_dirty.is_empty());
+        assert_eq!(negative, EINVAL);
+        assert_eq!(neg, -1);
+        assert_eq!(huge, EINVAL);
+        assert_eq!(overflow, EINVAL);
+        assert_eq!(overflow_at, i64::MAX);
+        assert_eq!(dir_off, ESPIPE);
+        assert_eq!(dir_at, 0);
+        assert_eq!(dir_null, EINVAL);
+        assert_eq!(in_before, 0);
+        assert_eq!(first, 2);
+        assert_eq!(second, 2);
+        assert_eq!(third, 2);
+        assert_eq!(at, 6);
+        assert_eq!(in_after, 4);
+        assert_eq!(out_after, 6);
+        assert_eq!(out_bytes.as_slice(), b"abcdef");
+        assert_eq!(fourth, 0);
+        assert_eq!(same, 3);
+        assert_eq!(same_off, 3);
+        assert_eq!(same_bytes.as_slice(), b"abcdef");
+        assert_eq!(crossed, 2);
+        assert_eq!(self_at, 3);
+        assert_eq!(crossed_off, 6);
+        assert_eq!(crossed_bytes.as_slice(), b"abcdbc");
+        assert_eq!(gap, 2);
+        assert_eq!(gap_off, 6);
+        assert_eq!(gap_bytes.as_slice(), b"ab\0\0ab");
+        assert_eq!(from_dirty, 5);
+        assert_eq!(dirty_bytes.as_slice(), b"DIRTY");
+        assert_eq!(big, EFBIG);
+        assert_eq!(one_off, 0);
+        assert_eq!(big_off, DIRTY_CAP as u64);
+        assert!(big_bytes.is_empty());
+        assert_eq!(closed, 0);
+        assert_eq!(stored.as_deref(), Some(&b"abcdef"[..]));
+        assert_eq!(source.as_deref(), Some(&b"abcdef"[..]));
+        assert_eq!(store_kept.as_deref(), Some(&b"store"[..]));
+        assert!(udp_ok);
+        assert_eq!(udp_out, EDESTADDRREQ);
+        assert_eq!(udp_in, EINVAL);
+        assert_eq!(udp_espipe, ESPIPE);
+        assert_eq!(udp_off, 0);
+        assert!(ep_ok);
+        assert_eq!(ep_out, EBADF);
+        assert_eq!(ep_in, EBADF);
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn sendfile_writes_a_pipe_and_rejects_its_input() {
+        crate::serial_print!("test sendfile_writes_a_pipe_and_rejects_its_input... ");
+        let wrote = crate::fs::write_canon("/sf-pipe", b"pqrs");
+        let id = push_test_pipe(false, false);
+        let mut ends = Fds::new(alloc::vec![
+            Some(file_at("/sf-pipe", 2, 0)),
+            Some(Fd::Pipe { id, writable: true }),
+            Some(Fd::Pipe { id, writable: false }),
+        ]);
+        let mut off = 0i64;
+        let espipe = sendfile_fds(&mut [&mut ends], 0, 0, 0, 2, Some(&mut off), 2);
+        let zero_file = sendfile_fds(&mut [&mut ends], 0, 0, 0, 2, None, 0);
+        let stream = sendfile_fds(&mut [&mut ends], 0, 0, 0, 2, None, 2);
+        let read_end = sendfile_fds(&mut [&mut ends], 0, 2, 0, 0, None, 2);
+        let n = sendfile_fds(&mut [&mut ends], 0, 1, 0, 0, None, 2);
+        let mut got = [0u8; 2];
+        let rn = pipe_read(id, &mut got);
+        let off_after = fd_off(&ends, 0);
+        let reader = ends[2].take().unwrap();
+        let closed_r = finish_close(reader, 2, 0);
+        let epipe = sendfile_fds(&mut [&mut ends], 0, 1, 0, 0, None, 2);
+        let off_epipe = fd_off(&ends, 0);
+        let writer = ends[1].take().unwrap();
+        let closed_w = finish_close(writer, 1, 0);
+        drop(ends);
+        let wrote_con = crate::fs::write_canon("/sf-con", b".");
+        let mut con = Fds::new(alloc::vec![
+            Some(file_at("/sf-con", 2, 0)),
+            Some(Fd::console(true)),
+            Some(Fd::console(false)),
+        ]);
+        let con_n = sendfile_fds(&mut [&mut con], 0, 1, 0, 0, None, 1);
+        let con_bad = sendfile_fds(&mut [&mut con], 0, 2, 0, 0, None, 1);
+        let con_off = fd_off(&con, 0);
+        drop(con);
+        assert_eq!(wrote, Ok(4));
+        assert_eq!(espipe, ESPIPE);
+        assert_eq!(off, 0);
+        assert_eq!(zero_file, EINVAL);
+        assert_eq!(stream, EINVAL);
+        assert_eq!(read_end, EBADF);
+        assert_eq!(n, 2);
+        assert_eq!(rn, 2);
+        assert_eq!(&got, b"pq");
+        assert_eq!(off_after, 2);
+        assert_eq!(closed_r, 0);
+        assert_eq!(epipe, EPIPE);
+        assert_eq!(off_epipe, 2);
+        assert_eq!(closed_w, 0);
+        assert_eq!(wrote_con, Ok(1));
+        assert_eq!(con_n, 1);
+        assert_eq!(con_bad, EBADF);
+        assert_eq!(con_off, 1);
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn sendfile_copies_into_tcp() {
+        crate::serial_print!("test sendfile_copies_into_tcp... ");
+        let wrote = crate::fs::write_canon("/sf-tcp", b"ping");
+        let listener = crate::net::tcp_open(true).expect("listen");
+        crate::net::tcp_bind(listener, 0x7f00_0001, 19011).expect("bind");
+        crate::net::tcp_listen(listener, 1).expect("listen");
+        let client = crate::net::tcp_open(true).expect("client");
+        crate::net::tcp_connect(client, 0x7f00_0001, 19011).expect("connect");
+        let (accepted, _, _) = crate::net::tcp_accept(listener).expect("accept");
+        let bare = crate::net::tcp_open(true).expect("bare");
+        let mut fds = Fds::new(alloc::vec![
+            Some(file_at("/sf-tcp", 2, 0)),
+            Some(Fd::Tcp { id: client }),
+            Some(Fd::Tcp { id: bare }),
+            Some(file_at("/sf-tcp", 2, 0)),
+        ]);
+        let n = sendfile_fds(&mut [&mut fds], 0, 1, 0, 0, None, 4);
+        let mut buf = [0u8; 4];
+        let got = crate::net::tcp_recv(accepted, &mut buf);
+        let off = fd_off(&fds, 0);
+        // Конец файла — успех 0 и до сокета не доходит. Здесь байты ещё есть.
+        let not_conn = sendfile_fds(&mut [&mut fds], 0, 2, 0, 3, None, 4);
+        let off_bare = fd_off(&fds, 3);
+        let mut at = 0i64;
+        let espipe = sendfile_fds(&mut [&mut fds], 0, 0, 0, 1, Some(&mut at), 1);
+        let no_read = sendfile_fds(&mut [&mut fds], 0, 0, 0, 1, None, 1);
+        let client_fd = fds[1].take().unwrap();
+        let closed_c = finish_close(client_fd, 1, 0);
+        let bare_fd = fds[2].take().unwrap();
+        let closed_b = finish_close(bare_fd, 2, 0);
+        crate::net::tcp_close(accepted);
+        crate::net::tcp_close(listener);
+        drop(fds);
+        let (rn, err) = match got {
+            Ok((k, _, _)) => (k, 0),
+            Err(e) => (0, e),
+        };
+        assert_eq!(wrote, Ok(4));
+        assert_eq!(n, 4);
+        assert_eq!(err, 0);
+        assert_eq!(rn, 4);
+        assert_eq!(&buf, b"ping");
+        assert_eq!(off, 4);
+        assert_eq!(not_conn, ENOTCONN);
+        assert_eq!(off_bare, 0);
+        assert_eq!(espipe, ESPIPE);
+        assert_eq!(at, 0);
+        assert_eq!(no_read, EINVAL);
+        assert_eq!(closed_c, 0);
+        assert_eq!(closed_b, 0);
         crate::serial_println!("[ok]");
     }
 }
