@@ -61,6 +61,11 @@
 //! Файл и канал копируются в обе стороны, два разных канала — тоже.
 //! Сокет, консоль, каталог и epoll не копируются: `EINVAL`.
 //! `O_APPEND` у файла-приёмника — `EINVAL`. Длина 0 — успех до проверки флагов.
+//! `copy_file_range` копирует байты только между двумя обычными файлами.
+//! Каталог — `EISDIR` раньше канала, сокета, консоли и epoll (`EINVAL`).
+//! `O_APPEND` у приёмника — `EBADF`. Ненулевой флаг — `EINVAL` после обоих fd.
+//! Длина 0 не успех заранее. Наложение одного файла — `EINVAL`.
+//! За концом файла — 0 и смещения стоят. Позиция приёмника на 1 МиБ — `EFBIG`.
 //! `F_SETFL` хранит `O_APPEND` у файла и `O_NONBLOCK` у описания. Чужой бит —
 //! `EINVAL` до поиска fd. `O_APPEND` на канале, сокете, консоли, каталоге и
 //! epoll — `EINVAL`. Канал с `O_NONBLOCK` отдаёт `EAGAIN`, когда читать нечего
@@ -109,7 +114,7 @@ errno! {
     ERANGE = 34, ENOSYS = 38, ENOTEMPTY = 39, ELOOP = 40, EWOULDBLOCK = 11,
     E2BIG = 7, ENOEXEC = 8, EAGAIN = 11, EDESTADDRREQ = 89, EMSGSIZE = 90,
     ENOPROTOOPT = 92, EPROTONOSUPPORT = 93, EAFNOSUPPORT = 97, EADDRINUSE = 98,
-    EADDRNOTAVAIL = 99, ENETDOWN = 100, EOPNOTSUPP = 95,
+    EADDRNOTAVAIL = 99, ENETDOWN = 100, EOPNOTSUPP = 95, EOVERFLOW = 75,
 }
 
 /// Больше этого за один read/write не копируем: иначе длина из syscall
@@ -796,6 +801,8 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         40 => sys_sendfile(a1, a2, a3, a4),
         // splice: (in, off_in*, out, off_out*, len, flags). len 0 — успех до флагов.
         275 => sys_splice(a1, a2, a3, a4, a5, a6),
+        // copy_file_range: (in, off_in*, out, off_out*, len, flags).
+        326 => sys_copy_file_range(a1, a2, a3, a4, a5, a6),
         19 => sys_rwv(a1, a2, a3, false),
         20 => sys_rwv(a1, a2, a3, true),
         21 | 439 => {
@@ -4198,6 +4205,296 @@ fn sys_splice(in_fd: u64, off_in_ptr: u64, out_fd: u64, off_out_ptr: u64, len: u
                 }
             }
             done.n
+        }
+    }
+}
+
+/// Вид конца `copy_file_range`. Каталог отдельно: `EISDIR` раньше, чем
+/// «это не обычный файл».
+enum CfrKind {
+    File {
+        name: String,
+        offset: u64,
+        accmode: u8,
+        append: bool,
+        len: u64,
+    },
+    Dir,
+    Other,
+}
+
+fn cfr_kind(slot: &Fd) -> CfrKind {
+    match slot {
+        Fd::Dir { .. } => CfrKind::Dir,
+        Fd::File {
+            name,
+            offset,
+            accmode,
+            append,
+            dirty,
+            ..
+        } => {
+            let len = if let Some(data) = dirty {
+                data.len() as u64
+            } else {
+                let n = crate::fs::size_of(name);
+                if n > 0 { n as u64 } else { 0 }
+            };
+            CfrKind::File {
+                name: name.clone(),
+                offset: *offset,
+                accmode: *accmode,
+                append: *append,
+                len,
+            }
+        }
+        _ => CfrKind::Other,
+    }
+}
+
+/// `pos + count < pos` в беззнаковой арифметике, как у Linux для `loff_t + size_t`.
+fn pos_overflows(pos: i64, count: u64) -> bool {
+    (pos as u64).wrapping_add(count) < pos as u64
+}
+
+fn cfr_shorten_eof(pos: i64, size: u64, count: u64) -> u64 {
+    if pos >= 0 && pos as u64 >= size {
+        0
+    } else if pos >= 0 {
+        count.min(size - pos as u64)
+    } else {
+        count
+    }
+}
+
+fn cfr_limit_out(pos: i64, count: u64) -> Result<u64, u64> {
+    if pos >= DIRTY_CAP as i64 {
+        return Err(EFBIG);
+    }
+    if pos >= 0 {
+        Ok(count.min(DIRTY_CAP as u64 - pos as u64))
+    } else {
+        Ok(count)
+    }
+}
+
+fn cfr_overlap(pos_in: i64, pos_out: i64, count: u64) -> bool {
+    let end_out = (pos_out as u64).wrapping_add(count);
+    let end_in = (pos_in as u64).wrapping_add(count);
+    end_out > pos_in as u64 && (pos_out as u64) < end_in
+}
+
+fn cfr_verify(pos: i64, count: u64) -> Result<(), u64> {
+    if (count as i64) < 0 || pos < 0 || pos.checked_add(count as i64).is_none() {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+struct CfrDone {
+    n: u64,
+    in_word: Option<i64>,
+    out_word: Option<i64>,
+}
+
+fn cfr_none() -> CfrDone {
+    CfrDone {
+        n: 0,
+        in_word: None,
+        out_word: None,
+    }
+}
+
+/// Копия двух обычных файлов по уже взятой таблице. Замки не смотрятся.
+/// `None` у смещения — двигать позицию этого fd. Длина 0 до флага и вида
+/// файла не успех: пустой диапазон возвращается только после проверок.
+fn copy_file_range_locked(
+    fds: &mut Fds,
+    in_fd: u64,
+    off_in: Option<i64>,
+    out_fd: u64,
+    off_out: Option<i64>,
+    len: u64,
+    flags: u64,
+) -> Result<CfrDone, u64> {
+    if fds.get(in_fd as usize).and_then(|s| s.as_ref()).is_none() {
+        return Err(EBADF);
+    }
+    if fds.get(out_fd as usize).and_then(|s| s.as_ref()).is_none() {
+        return Err(EBADF);
+    }
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let in_kind = match fds.get(in_fd as usize).and_then(|s| s.as_ref()) {
+        Some(slot) => cfr_kind(slot),
+        None => return Err(EBADF),
+    };
+    let out_kind = match fds.get(out_fd as usize).and_then(|s| s.as_ref()) {
+        Some(slot) => cfr_kind(slot),
+        None => return Err(EBADF),
+    };
+    if matches!(in_kind, CfrKind::Dir) || matches!(out_kind, CfrKind::Dir) {
+        return Err(EISDIR);
+    }
+    if matches!(in_kind, CfrKind::Other) || matches!(out_kind, CfrKind::Other) {
+        return Err(EINVAL);
+    }
+    let CfrKind::File {
+        name: in_name,
+        offset: in_off_fd,
+        accmode: in_acc,
+        len: in_len,
+        ..
+    } = in_kind
+    else {
+        return Err(EINVAL);
+    };
+    let CfrKind::File {
+        name: out_name,
+        offset: out_off_fd,
+        accmode: out_acc,
+        append,
+        ..
+    } = out_kind
+    else {
+        return Err(EINVAL);
+    };
+    if in_acc == 1 || out_acc == 0 || append {
+        return Err(EBADF);
+    }
+    let pos_in = off_in.unwrap_or(in_off_fd as i64);
+    let pos_out = off_out.unwrap_or(out_off_fd as i64);
+    if pos_overflows(pos_in, len) || pos_overflows(pos_out, len) {
+        return Err(EOVERFLOW);
+    }
+    let count = cfr_shorten_eof(pos_in, in_len, len);
+    let count = cfr_limit_out(pos_out, count)?;
+    if same_key(&file_key(&in_name), &file_key(&out_name)) && cfr_overlap(pos_in, pos_out, count)
+    {
+        return Err(EINVAL);
+    }
+    cfr_verify(pos_in, count)?;
+    cfr_verify(pos_out, count)?;
+    if count == 0 {
+        return Ok(cfr_none());
+    }
+    let bytes = match fds.get(in_fd as usize).and_then(|s| s.as_ref()) {
+        Some(Fd::File { name, dirty, .. }) => send_file_slice(name, dirty, pos_in as u64, count),
+        _ => return Err(EBADF),
+    };
+    if bytes.is_empty() {
+        return Ok(cfr_none());
+    }
+    let n = match fds.get_mut(out_fd as usize).and_then(|s| s.as_mut()) {
+        Some(slot) => write_file_at(slot, pos_out as u64, &bytes, false)?,
+        None => return Err(EBADF),
+    };
+    if n == 0 {
+        return Ok(cfr_none());
+    }
+    // Сначала вход, потом выход. Оба неявных смещения одного fd — это один
+    // сдвиг на n: второй видит, что позиция уже уехала со снимка.
+    if off_in.is_none() {
+        bump_send_offset(fds, in_fd, &in_name, in_off_fd, n);
+    }
+    if off_out.is_none() {
+        bump_send_offset(fds, out_fd, &out_name, out_off_fd, n);
+    }
+    Ok(CfrDone {
+        n: n as u64,
+        in_word: off_in.map(|p| p + n as i64),
+        out_word: off_out.map(|p| p + n as i64),
+    })
+}
+
+/// `copy_file_range` по уже взятой таблице. Замки не смотрятся и вызов не ждёт.
+#[cfg(test)]
+pub(crate) fn copy_file_range_fds(
+    fds: &mut Fds,
+    in_fd: u64,
+    mut off_in: Option<&mut i64>,
+    out_fd: u64,
+    mut off_out: Option<&mut i64>,
+    len: u64,
+    flags: u64,
+) -> u64 {
+    let in_copy = off_in.as_deref().copied();
+    let out_copy = off_out.as_deref().copied();
+    match copy_file_range_locked(fds, in_fd, in_copy, out_fd, out_copy, len, flags) {
+        Err(e) => e,
+        Ok(done) => {
+            if let (Some(slot), Some(pos)) = (off_in.as_mut(), done.in_word) {
+                **slot = pos;
+            }
+            if let (Some(slot), Some(pos)) = (off_out.as_mut(), done.out_word) {
+                **slot = pos;
+            }
+            done.n
+        }
+    }
+}
+
+/// Системный вызов 326. Без задачи — `EPERM` ещё до флагов, указателей и
+/// длины 0. Плохой указатель — `EFAULT` только когда оба fd уже есть.
+fn sys_copy_file_range(
+    in_fd: u64,
+    off_in_ptr: u64,
+    out_fd: u64,
+    off_out_ptr: u64,
+    len: u64,
+    flags: u64,
+) -> u64 {
+    let Some(mine) = task::with_current_task(|t| t.fds.clone()) else {
+        return EPERM;
+    };
+    {
+        let guard = mine.lock();
+        if guard.get(in_fd as usize).and_then(|s| s.as_ref()).is_none() {
+            return EBADF;
+        }
+        if guard.get(out_fd as usize).and_then(|s| s.as_ref()).is_none() {
+            return EBADF;
+        }
+    }
+    let mut off_in = None;
+    let mut off_out = None;
+    if off_in_ptr != 0 {
+        let mut raw = [0u8; 8];
+        if !u_read(off_in_ptr, &mut raw) {
+            return EFAULT;
+        }
+        off_in = Some(i64::from_le_bytes(raw));
+    }
+    if off_out_ptr != 0 {
+        let mut raw = [0u8; 8];
+        if !u_read(off_out_ptr, &mut raw) {
+            return EFAULT;
+        }
+        off_out = Some(i64::from_le_bytes(raw));
+    }
+    let done = {
+        let mut guard = mine.lock();
+        copy_file_range_locked(&mut guard, in_fd, off_in, out_fd, off_out, len, flags)
+    };
+    match done {
+        Err(e) => e,
+        Ok(done) => {
+            if done.n == 0 {
+                return 0;
+            }
+            let mut fault = false;
+            if let Some(pos) = done.in_word {
+                if off_in_ptr != 0 && !u_write(off_in_ptr, &pos.to_le_bytes()) {
+                    fault = true;
+                }
+            }
+            if let Some(pos) = done.out_word {
+                if off_out_ptr != 0 && !u_write(off_out_ptr, &pos.to_le_bytes()) {
+                    fault = true;
+                }
+            }
+            if fault { EFAULT } else { done.n }
         }
     }
 }
@@ -8576,6 +8873,551 @@ mod tests {
         assert_eq!(&got, b"xy");
         assert_eq!(full, EAGAIN);
         assert_eq!(off_full, 0);
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn copy_file_range_copies_two_regular_files() {
+        crate::serial_print!("test copy_file_range_copies_two_regular_files... ");
+        // Без задачи номер не ищем: даже длина 0 и чужой флаг — EPERM.
+        let no_task = sys_copy_file_range(0, 0, 0, 0, 0, 0);
+        let no_task_flag = sys_copy_file_range(0, 0, 0, 0, 0, 1);
+        let no_task_ptr = sys_copy_file_range(0, 0x1000, 1, 0x2000, 4, 0);
+
+        let wrote_in = crate::fs::write_canon("/cfr-in", b"abcdef");
+        let wrote_out = crate::fs::write_canon("/cfr-out", b"XYZW");
+        let wrote_same = crate::fs::write_canon("/cfr-same", b"abcdefgh");
+        let wrote_self = crate::fs::write_canon("/cfr-self", b"abcdefgh");
+        let wrote_gap = crate::fs::write_canon("/cfr-gap", b"");
+        let wrote_ab = crate::fs::write_canon("/cfr-ab", b"ab");
+        let wrote_store = crate::fs::write_canon("/cfr-store", b"store");
+        let wrote_from = crate::fs::write_canon("/cfr-fromd", b"");
+        let wrote_big = crate::fs::write_canon("/cfr-big", b"");
+        let wrote_huge = crate::fs::write_canon("/cfr-huge", b"wxyz");
+        let wrote_short = crate::fs::write_canon("/cfr-short", b"");
+        let wrote_eof = crate::fs::write_canon("/cfr-eof", b"abcd");
+        let wrote_eofo = crate::fs::write_canon("/cfr-eofo", b"ZZ");
+        let wrote_a = crate::fs::write_canon("/cfr-a", b"abcdefgh");
+        let wrote_im = crate::fs::write_canon("/cfr-impl", b"pqrs");
+        let wrote_imo = crate::fs::write_canon("/cfr-implo", b"");
+        let wrote_exi = crate::fs::write_canon("/cfr-exin", b"abcdef");
+        let wrote_exo = crate::fs::write_canon("/cfr-exout", b"XYZW");
+        let wrote_q = crate::fs::write_canon("/cfr-q", b"Q");
+        let wrote_missd = crate::fs::write_canon("/cfr-missd", b"");
+        let wrote_tail = crate::fs::write_canon("/cfr-tail", b"wxyz");
+
+        const IN: usize = 0;
+        const OUT: usize = 1;
+        const WO: usize = 2;
+        const RO: usize = 3;
+        const AP: usize = 4;
+        const SAME: usize = 5;
+        const SELF: usize = 6;
+        const GAP: usize = 7;
+        const AB: usize = 8;
+        const STO: usize = 9;
+        const FROM: usize = 10;
+        const BIG: usize = 11;
+        const HUGE: usize = 12;
+        const SHORT: usize = 13;
+        const EOFS: usize = 14;
+        const EOFD: usize = 15;
+        const LA: usize = 16;
+        const LB: usize = 17;
+        const IM: usize = 18;
+        const IMO: usize = 19;
+        const EXI: usize = 20;
+        const EXO: usize = 21;
+        const Q: usize = 22;
+        const MISS: usize = 23;
+        const MISD: usize = 24;
+        const TAIL: usize = 25;
+        const DIRN: usize = 26;
+
+        let mut table = Fds::new(alloc::vec![
+            Some(file_at("/cfr-in", 2, 0)),
+            Some(file_at("/cfr-out", 2, 0)),
+            Some(file_at("/cfr-in", 1, 0)),
+            Some(file_at("/cfr-out", 0, 0)),
+            Some(file_append("/cfr-out")),
+            Some(file_at("/cfr-same", 2, 0)),
+            Some(file_at("/cfr-self", 2, 0)),
+            Some(file_at("/cfr-gap", 2, 0)),
+            Some(file_at("/cfr-ab", 2, 0)),
+            Some(file_with_dirty("/cfr-store", b"DIRTY!")),
+            Some(file_at("/cfr-fromd", 2, 0)),
+            Some(file_at("/cfr-big", 2, DIRTY_CAP as u64)),
+            Some(file_at("/cfr-huge", 2, 0)),
+            Some(file_at("/cfr-short", 2, (DIRTY_CAP - 2) as u64)),
+            Some(file_at("/cfr-eof", 2, 4)),
+            Some(file_at("/cfr-eofo", 2, 0)),
+            Some(file_at("/cfr-a", 2, 0)),
+            Some(file_at("/cfr-a", 2, 0)),
+            Some(file_at("/cfr-impl", 2, 0)),
+            Some(file_at("/cfr-implo", 2, 0)),
+            Some(file_at("/cfr-exin", 2, 0)),
+            Some(file_at("/cfr-exout", 2, 0)),
+            Some(file_at("/cfr-q", 2, 0)),
+            Some(file_at("/cfr-no-such", 2, 0)),
+            Some(file_at("/cfr-missd", 2, 0)),
+            Some(file_at("/cfr-tail", 2, 0)),
+            Some(Fd::Dir {
+                prefix: "/".into(),
+                idx: 0,
+                nonblock: false,
+                ofd: fresh_ofd(),
+            }),
+        ]);
+
+        let zero = copy_file_range_fds(&mut table, IN as u64, None, OUT as u64, None, 0, 0);
+        let zero_in = fd_off(&table, IN);
+        let zero_out = fd_off(&table, OUT);
+        let zero_flag = copy_file_range_fds(&mut table, IN as u64, None, OUT as u64, None, 0, 1);
+        let mut neg = -1i64;
+        let neg_zero = copy_file_range_fds(
+            &mut table,
+            IN as u64,
+            Some(&mut neg),
+            OUT as u64,
+            None,
+            0,
+            0,
+        );
+        let missing_in = copy_file_range_fds(&mut table, 40, None, OUT as u64, None, 2, 7);
+        let missing_out = copy_file_range_fds(&mut table, IN as u64, None, 40, None, 2, 0);
+        let wronly = copy_file_range_fds(&mut table, WO as u64, None, OUT as u64, None, 2, 0);
+        let rdonly = copy_file_range_fds(&mut table, IN as u64, None, RO as u64, None, 2, 0);
+        let append0 = copy_file_range_fds(&mut table, IN as u64, None, AP as u64, None, 0, 0);
+        let append = copy_file_range_fds(&mut table, IN as u64, None, AP as u64, None, 2, 0);
+        let append_bytes = fd_bytes(&table, AP);
+        let same = copy_file_range_fds(&mut table, SAME as u64, None, SAME as u64, None, 4, 0);
+        let same_off = fd_off(&table, SAME);
+        let same_bytes = fd_bytes(&table, SAME);
+        let mut ov = 1i64;
+        let overflow = copy_file_range_fds(
+            &mut table,
+            IN as u64,
+            Some(&mut ov),
+            OUT as u64,
+            None,
+            u64::MAX,
+            0,
+        );
+        let mut nrm = -1i64;
+        let neg_wrap = copy_file_range_fds(
+            &mut table,
+            Q as u64,
+            Some(&mut nrm),
+            OUT as u64,
+            None,
+            1,
+            0,
+        );
+        let efbig_eof = copy_file_range_fds(&mut table, EOFS as u64, None, BIG as u64, None, 4, 0);
+        let eof_off = fd_off(&table, EOFS);
+        let efbig = copy_file_range_fds(&mut table, Q as u64, None, BIG as u64, None, 1, 0);
+        let q_off = fd_off(&table, Q);
+        let big_off = fd_off(&table, BIG);
+        let big_bytes = fd_bytes(&table, BIG);
+        let mut ncap = -1i64;
+        let efbig_neg = copy_file_range_fds(
+            &mut table,
+            Q as u64,
+            Some(&mut ncap),
+            BIG as u64,
+            None,
+            0,
+            0,
+        );
+        let dir_flag = copy_file_range_fds(&mut table, IN as u64, None, DIRN as u64, None, 1, 1);
+        let dir_out = copy_file_range_fds(&mut table, IN as u64, None, DIRN as u64, None, 1, 0);
+        let dir_in = copy_file_range_fds(&mut table, DIRN as u64, None, OUT as u64, None, 1, 0);
+        let absent = copy_file_range_fds(&mut table, MISS as u64, None, MISD as u64, None, 4, 0);
+        let absent_off = fd_off(&table, MISS);
+        let absent_bytes = fd_bytes(&table, MISD);
+        let mut at_max = i64::MAX;
+        let at_end = copy_file_range_fds(
+            &mut table,
+            IN as u64,
+            Some(&mut at_max),
+            MISD as u64,
+            None,
+            1,
+            0,
+        );
+        let mut eof_in = 4i64;
+        let mut eof_out = 0i64;
+        let eof = copy_file_range_fds(
+            &mut table,
+            EOFS as u64,
+            Some(&mut eof_in),
+            EOFD as u64,
+            Some(&mut eof_out),
+            2,
+            0,
+        );
+        let eof_dst = fd_bytes(&table, EOFD);
+        // Два описания одного пути. Без тома ключ — сам путь, на ext2 — inode.
+        let mut link_bad_in = 0i64;
+        let mut link_bad_out = 2i64;
+        let link_overlap = copy_file_range_fds(
+            &mut table,
+            LA as u64,
+            Some(&mut link_bad_in),
+            LB as u64,
+            Some(&mut link_bad_out),
+            4,
+            0,
+        );
+
+        let first = copy_file_range_fds(&mut table, IN as u64, None, OUT as u64, None, 2, 0);
+        let off_in1 = fd_off(&table, IN);
+        let off_out1 = fd_off(&table, OUT);
+        let second = copy_file_range_fds(&mut table, IN as u64, None, OUT as u64, None, 2, 0);
+        let off_in2 = fd_off(&table, IN);
+        let off_out2 = fd_off(&table, OUT);
+        let out_bytes = fd_bytes(&table, OUT);
+        let mut ex_in = 1i64;
+        let mut ex_out = 2i64;
+        let explicit = copy_file_range_fds(
+            &mut table,
+            EXI as u64,
+            Some(&mut ex_in),
+            EXO as u64,
+            Some(&mut ex_out),
+            2,
+            0,
+        );
+        let ex_off_in = fd_off(&table, EXI);
+        let ex_off_out = fd_off(&table, EXO);
+        let ex_bytes = fd_bytes(&table, EXO);
+        let mut self_in = 0i64;
+        let mut self_out = 4i64;
+        let crossed = copy_file_range_fds(
+            &mut table,
+            SELF as u64,
+            Some(&mut self_in),
+            SELF as u64,
+            Some(&mut self_out),
+            4,
+            0,
+        );
+        let self_off = fd_off(&table, SELF);
+        let self_bytes = fd_bytes(&table, SELF);
+        let mut huge_in = 0i64;
+        let mut huge_out = 4i64;
+        let huge = copy_file_range_fds(
+            &mut table,
+            HUGE as u64,
+            Some(&mut huge_in),
+            HUGE as u64,
+            Some(&mut huge_out),
+            1u64 << 63,
+            0,
+        );
+        let huge_off = fd_off(&table, HUGE);
+        let huge_bytes = fd_bytes(&table, HUGE);
+        let mut gap_in = 0i64;
+        let mut gap_out = 4i64;
+        let gap = copy_file_range_fds(
+            &mut table,
+            AB as u64,
+            Some(&mut gap_in),
+            GAP as u64,
+            Some(&mut gap_out),
+            2,
+            0,
+        );
+        let gap_off = fd_off(&table, GAP);
+        let gap_bytes = fd_bytes(&table, GAP);
+        let from_dirty = copy_file_range_fds(&mut table, STO as u64, None, FROM as u64, None, 8, 0);
+        let dirty_src = fd_bytes(&table, STO);
+        let dirty_dst = fd_bytes(&table, FROM);
+        let mut im_out = 0i64;
+        let one = copy_file_range_fds(
+            &mut table,
+            IM as u64,
+            None,
+            IMO as u64,
+            Some(&mut im_out),
+            2,
+            0,
+        );
+        let im_off = fd_off(&table, IM);
+        let imo_off = fd_off(&table, IMO);
+        let im_bytes = fd_bytes(&table, IMO);
+        let mut link_in = 0i64;
+        let mut link_out = 4i64;
+        let link_copy = copy_file_range_fds(
+            &mut table,
+            LA as u64,
+            Some(&mut link_in),
+            LB as u64,
+            Some(&mut link_out),
+            4,
+            0,
+        );
+        let link_off_a = fd_off(&table, LA);
+        let link_off_b = fd_off(&table, LB);
+        let link_dirty = fd_bytes(&table, LB);
+        let link_store_before = crate::fs::read_canon("/cfr-a");
+        let mut short_in = 0i64;
+        let mut short_out = (DIRTY_CAP - 2) as i64;
+        let short_n = copy_file_range_fds(
+            &mut table,
+            TAIL as u64,
+            Some(&mut short_in),
+            SHORT as u64,
+            Some(&mut short_out),
+            4,
+            0,
+        );
+        let short_fd = fd_off(&table, SHORT);
+        let (short_len, short_tail) = match table.get(SHORT).and_then(|s| s.as_ref()) {
+            Some(Fd::File {
+                dirty: Some(data), ..
+            }) => {
+                let n = data.len();
+                let tail = if n >= 2 {
+                    [data[n - 2], data[n - 1]]
+                } else {
+                    [0, 0]
+                };
+                (n, tail)
+            }
+            _ => (0, [0, 0]),
+        };
+
+        let out_fd = table[OUT].take().unwrap();
+        let closed_out = finish_close(out_fd, OUT as u64, 0);
+        let from_fd = table[FROM].take().unwrap();
+        let closed_from = finish_close(from_fd, FROM as u64, 0);
+        let link_fd = table[LB].take().unwrap();
+        let closed_link = finish_close(link_fd, LB as u64, 0);
+        drop(table);
+
+        let stored_out = crate::fs::read_canon("/cfr-out");
+        let stored_in = crate::fs::read_canon("/cfr-in");
+        let stored_src = crate::fs::read_canon("/cfr-store");
+        let stored_from = crate::fs::read_canon("/cfr-fromd");
+        let stored_a = crate::fs::read_canon("/cfr-a");
+
+        assert_eq!(no_task, EPERM);
+        assert_eq!(no_task_flag, EPERM);
+        assert_eq!(no_task_ptr, EPERM);
+        assert_eq!(wrote_in, Ok(6));
+        assert_eq!(wrote_out, Ok(4));
+        assert_eq!(wrote_same, Ok(8));
+        assert_eq!(wrote_self, Ok(8));
+        assert_eq!(wrote_gap, Ok(0));
+        assert_eq!(wrote_ab, Ok(2));
+        assert_eq!(wrote_store, Ok(5));
+        assert_eq!(wrote_from, Ok(0));
+        assert_eq!(wrote_big, Ok(0));
+        assert_eq!(wrote_huge, Ok(4));
+        assert_eq!(wrote_short, Ok(0));
+        assert_eq!(wrote_eof, Ok(4));
+        assert_eq!(wrote_eofo, Ok(2));
+        assert_eq!(wrote_a, Ok(8));
+        assert_eq!(wrote_im, Ok(4));
+        assert_eq!(wrote_imo, Ok(0));
+        assert_eq!(wrote_exi, Ok(6));
+        assert_eq!(wrote_exo, Ok(4));
+        assert_eq!(wrote_q, Ok(1));
+        assert_eq!(wrote_missd, Ok(0));
+        assert_eq!(wrote_tail, Ok(4));
+        assert_eq!(zero, 0);
+        assert_eq!(zero_in, 0);
+        assert_eq!(zero_out, 0);
+        assert_eq!(zero_flag, EINVAL);
+        assert_eq!(neg_zero, EINVAL);
+        assert_eq!(neg, -1);
+        assert_eq!(missing_in, EBADF);
+        assert_eq!(missing_out, EBADF);
+        assert_eq!(wronly, EBADF);
+        assert_eq!(rdonly, EBADF);
+        assert_eq!(append0, EBADF);
+        assert_eq!(append, EBADF);
+        assert!(append_bytes.is_empty());
+        assert_eq!(same, EINVAL);
+        assert_eq!(same_off, 0);
+        assert!(same_bytes.is_empty());
+        assert_eq!(overflow, EOVERFLOW);
+        assert_eq!(ov, 1);
+        assert_eq!(neg_wrap, EOVERFLOW);
+        assert_eq!(nrm, -1);
+        assert_eq!(efbig_eof, EFBIG);
+        assert_eq!(eof_off, 4);
+        assert_eq!(efbig, EFBIG);
+        assert_eq!(q_off, 0);
+        assert_eq!(big_off, DIRTY_CAP as u64);
+        assert!(big_bytes.is_empty());
+        assert_eq!(efbig_neg, EFBIG);
+        assert_eq!(ncap, -1);
+        assert_eq!(dir_flag, EINVAL);
+        assert_eq!(dir_out, EISDIR);
+        assert_eq!(dir_in, EISDIR);
+        assert_eq!(absent, 0);
+        assert_eq!(absent_off, 0);
+        assert!(absent_bytes.is_empty());
+        assert_eq!(at_end, 0);
+        assert_eq!(at_max, i64::MAX);
+        assert_eq!(eof, 0);
+        assert_eq!(eof_in, 4);
+        assert_eq!(eof_out, 0);
+        assert!(eof_dst.is_empty());
+        assert_eq!(link_overlap, EINVAL);
+        assert_eq!(link_bad_in, 0);
+        assert_eq!(link_bad_out, 2);
+        assert_eq!(first, 2);
+        assert_eq!(off_in1, 2);
+        assert_eq!(off_out1, 2);
+        assert_eq!(second, 2);
+        assert_eq!(off_in2, 4);
+        assert_eq!(off_out2, 4);
+        assert_eq!(out_bytes.as_slice(), b"abcd");
+        assert_eq!(explicit, 2);
+        assert_eq!(ex_in, 3);
+        assert_eq!(ex_out, 4);
+        assert_eq!(ex_off_in, 0);
+        assert_eq!(ex_off_out, 0);
+        assert_eq!(ex_bytes.as_slice(), b"XYbc");
+        assert_eq!(crossed, 4);
+        assert_eq!(self_in, 4);
+        assert_eq!(self_out, 8);
+        assert_eq!(self_off, 0);
+        assert_eq!(self_bytes.as_slice(), b"abcdabcd");
+        assert_eq!(huge, 4);
+        assert_eq!(huge_in, 4);
+        assert_eq!(huge_out, 8);
+        assert_eq!(huge_off, 0);
+        assert_eq!(huge_bytes.as_slice(), b"wxyzwxyz");
+        assert_eq!(gap, 2);
+        assert_eq!(gap_in, 2);
+        assert_eq!(gap_out, 6);
+        assert_eq!(gap_off, 0);
+        assert_eq!(gap_bytes.as_slice(), b"\0\0\0\0ab");
+        assert_eq!(from_dirty, 6);
+        assert_eq!(dirty_src.as_slice(), b"DIRTY!");
+        assert_eq!(dirty_dst.as_slice(), b"DIRTY!");
+        assert_eq!(one, 2);
+        assert_eq!(im_off, 2);
+        assert_eq!(imo_off, 0);
+        assert_eq!(im_out, 2);
+        assert_eq!(im_bytes.as_slice(), b"pq");
+        assert_eq!(link_copy, 4);
+        assert_eq!(link_in, 4);
+        assert_eq!(link_out, 8);
+        assert_eq!(link_off_a, 0);
+        assert_eq!(link_off_b, 0);
+        assert_eq!(link_dirty.as_slice(), b"abcdabcd");
+        assert_eq!(link_store_before.as_deref(), Some(&b"abcdefgh"[..]));
+        assert_eq!(short_n, 2);
+        assert_eq!(short_in, 2);
+        assert_eq!(short_out, DIRTY_CAP as i64);
+        assert_eq!(short_fd, (DIRTY_CAP - 2) as u64);
+        assert_eq!(short_len, DIRTY_CAP);
+        assert_eq!(short_tail, [b'w', b'x']);
+        assert_eq!(closed_out, 0);
+        assert_eq!(closed_from, 0);
+        assert_eq!(closed_link, 0);
+        assert_eq!(stored_out.as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(stored_in.as_deref(), Some(&b"abcdef"[..]));
+        assert_eq!(stored_src.as_deref(), Some(&b"store"[..]));
+        assert_eq!(stored_from.as_deref(), Some(&b"DIRTY!"[..]));
+        assert_eq!(stored_a.as_deref(), Some(&b"abcdabcd"[..]));
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn copy_file_range_rejects_nonregular() {
+        crate::serial_print!("test copy_file_range_rejects_nonregular... ");
+        let id = push_test_pipe(true, true);
+        let primed = pipe_write(id, b"xy");
+        let wrote = crate::fs::write_canon("/cfr-reg", b"ab");
+        let uid = crate::net::udp_open(false);
+        let ep = epoll_alloc();
+        let udp_ok = uid.is_ok();
+        let ep_ok = ep.is_ok();
+        let mut pipe_file = 0u64;
+        let mut file_pipe = 0u64;
+        let mut dir_pipe = 0u64;
+        let mut pipe_dir = 0u64;
+        let mut dir_file = 0u64;
+        let mut file_dir = 0u64;
+        let mut udp_file = 0u64;
+        let mut file_udp = 0u64;
+        let mut file_con = 0u64;
+        let mut con_file = 0u64;
+        let mut ep_file = 0u64;
+        let mut file_ep = 0u64;
+        let mut pipe_flag = 0u64;
+        let mut pipe_zero = 0u64;
+        let mut dir_zero = 0u64;
+        let mut dir_flag = 0u64;
+        let mut got = [0u8; 2];
+        let mut rn = 0u64;
+        if let (Ok(udp), Ok(epid)) = (uid, ep) {
+            let mut fds = Fds::new(alloc::vec![
+                Some(Fd::Pipe { id, writable: false }),
+                Some(Fd::Pipe { id, writable: true }),
+                Some(file_at("/cfr-reg", 2, 0)),
+                Some(Fd::Dir {
+                    prefix: "/".into(),
+                    idx: 0,
+                    nonblock: false,
+                    ofd: fresh_ofd(),
+                }),
+                Some(Fd::Udp { id: udp }),
+                Some(Fd::console(true)),
+                Some(Fd::Epoll { id: epid }),
+            ]);
+            pipe_file = copy_file_range_fds(&mut fds, 0, None, 2, None, 2, 0);
+            file_pipe = copy_file_range_fds(&mut fds, 2, None, 1, None, 2, 0);
+            dir_pipe = copy_file_range_fds(&mut fds, 3, None, 1, None, 2, 0);
+            pipe_dir = copy_file_range_fds(&mut fds, 0, None, 3, None, 2, 0);
+            dir_file = copy_file_range_fds(&mut fds, 3, None, 2, None, 2, 0);
+            file_dir = copy_file_range_fds(&mut fds, 2, None, 3, None, 2, 0);
+            udp_file = copy_file_range_fds(&mut fds, 4, None, 2, None, 2, 0);
+            file_udp = copy_file_range_fds(&mut fds, 2, None, 4, None, 2, 0);
+            file_con = copy_file_range_fds(&mut fds, 2, None, 5, None, 2, 0);
+            con_file = copy_file_range_fds(&mut fds, 5, None, 2, None, 2, 0);
+            ep_file = copy_file_range_fds(&mut fds, 6, None, 2, None, 2, 0);
+            file_ep = copy_file_range_fds(&mut fds, 2, None, 6, None, 2, 0);
+            pipe_flag = copy_file_range_fds(&mut fds, 0, None, 2, None, 2, 1);
+            pipe_zero = copy_file_range_fds(&mut fds, 0, None, 2, None, 0, 0);
+            dir_zero = copy_file_range_fds(&mut fds, 3, None, 2, None, 0, 0);
+            dir_flag = copy_file_range_fds(&mut fds, 3, None, 2, None, 1, 1);
+            rn = pipe_read(id, &mut got);
+            for slot in 0..fds.len() {
+                if let Some(obj) = fds[slot].take() {
+                    let _ = finish_close(obj, slot as u64, 0);
+                }
+            }
+            drop(fds);
+        }
+        assert!(udp_ok);
+        assert!(ep_ok);
+        assert_eq!(primed, 2);
+        assert_eq!(wrote, Ok(2));
+        assert_eq!(pipe_file, EINVAL);
+        assert_eq!(file_pipe, EINVAL);
+        assert_eq!(dir_pipe, EISDIR);
+        assert_eq!(pipe_dir, EISDIR);
+        assert_eq!(dir_file, EISDIR);
+        assert_eq!(file_dir, EISDIR);
+        assert_eq!(udp_file, EINVAL);
+        assert_eq!(file_udp, EINVAL);
+        assert_eq!(file_con, EINVAL);
+        assert_eq!(con_file, EINVAL);
+        assert_eq!(ep_file, EINVAL);
+        assert_eq!(file_ep, EINVAL);
+        assert_eq!(pipe_flag, EINVAL);
+        assert_eq!(pipe_zero, EINVAL);
+        assert_eq!(dir_zero, EISDIR);
+        assert_eq!(dir_flag, EINVAL);
+        assert_eq!(rn, 2);
+        assert_eq!(&got, b"xy");
         crate::serial_println!("[ok]");
     }
 }
