@@ -15,7 +15,8 @@
 //! и адресов. Группы, уведомления и маршруты — `EOPNOTSUPP`.
 //! Сигналы 1–31 доставляются на возврате из syscall и с тика в ring 3, если
 //! задан `SA_RESTORER`. Смерть по сигналу — `WIFSIGNALED`. Блокирующий сон,
-//! futex, pipe, poll, recvfrom, `flock` и `F_SETLKW` возвращают `EINTR`.
+//! futex, pipe, poll, recvfrom, `flock`, `F_SETLKW` и `F_OFD_SETLKW`
+//! возвращают `EINTR`.
 //! Чтение консоли — нет.
 //! Задача стартует как root (uid/gid 0). `setuid`/`setgid` меняют id.
 //! `seccomp` strict режет всё, кроме read, write, rt_sigreturn и exit.
@@ -42,6 +43,11 @@
 //! `EAGAIN`, `F_SETLKW` ждёт. Любое `close` этого файла снимает все замки
 //! владельца, fork их не копирует. `flock` эти замки не видит. Канал, сокет,
 //! консоль и epoll — `EINVAL`.
+//! `F_OFD_GETLK`, `F_OFD_SETLK` и `F_OFD_SETLKW` держат тот же список за
+//! открытым описанием. `dup` и fork его делят и не конфликтуют, второе
+//! открытие конфликтует, снимает последнее закрытие. С POSIX-замком
+//! конфликтует. `F_GETLK` такого замка пишет `l_pid` -1, ненулевой `l_pid`
+//! запроса — `EINVAL`. `F_OFD_SETLKW` ждёт. `flock` его не видит.
 //! `F_SETFL` хранит `O_APPEND` у файла и `O_NONBLOCK` у описания. Чужой бит —
 //! `EINVAL` до поиска fd. `O_APPEND` на канале, сокете, консоли, каталоге и
 //! epoll — `EINVAL`. Канал с `O_NONBLOCK` отдаёт `EAGAIN`, когда читать нечего
@@ -122,15 +128,34 @@ fn copy_from_user(addr: u64, len: usize) -> Option<Vec<u8>> {
 
 // ---- Дескрипторы файлов ----
 
-/// Состояние `flock` одного открытого описания. `dup` и fork клонируют `Arc`.
+/// Состояние одного открытого описания. `dup` и fork клонируют `Arc`.
+/// `mode` — `flock`. `id` — владелец замков `F_OFD_*`, из того же счётчика,
+/// что номер таблицы fd, поэтому с ним не совпадает. Последний `drop`
+/// снимает замки этого описания и только их.
 pub struct Ofd {
     mode: AtomicU8,
+    id: u64,
+}
+
+impl Drop for Ofd {
+    fn drop(&mut self) {
+        // Список берётся отдельно: под ним эту структуру не ронять.
+        posix_drop_owner(self.id);
+    }
 }
 
 pub(crate) fn fresh_ofd() -> Arc<Ofd> {
     Arc::new(Ofd {
         mode: AtomicU8::new(0),
+        id: NEXT_POSIX_OWNER.fetch_add(1, Ordering::Relaxed),
     })
+}
+
+pub(crate) fn fd_ofd_id(fd: &Fd) -> Option<u64> {
+    match fd {
+        Fd::File { ofd, .. } | Fd::Dir { ofd, .. } | Fd::Console { ofd, .. } => Some(ofd.id),
+        _ => None,
+    }
 }
 
 /// Дескриптор открытого файла задачи.
@@ -3268,9 +3293,8 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 {
             }
             sys_setfl(fd, arg & O_APPEND != 0, arg & O_NONBLOCK != 0)
         }
-        // F_GETLK/F_SETLK/F_SETLKW и те же 64-битные номера на x86_64.
-        // F_OFD_* остаются в ветке неизвестной команды.
-        5 | 12 | 6 | 13 | 7 | 14 => sys_fcntl_lock(fd, cmd, arg),
+        // F_GETLK/F_SETLK/F_SETLKW, те же 64-битные номера и F_OFD_*.
+        5 | 12 | 6 | 13 | 7 | 14 | 36 | 37 | 38 => sys_fcntl_lock(fd, cmd, arg),
         _ => 0,
     }
 }
@@ -3290,6 +3314,10 @@ pub(crate) struct RecLock {
     pub l_whence: i16,
     pub l_start: i64,
     pub l_len: i64,
+    /// Для `F_OFD_*` обязан быть 0, иначе `EINVAL`. POSIX это поле запроса не смотрит.
+    pub l_pid: i32,
+    /// Команда `F_OFD_*`: владелец — открытое описание, в ответе `l_pid` равен -1.
+    pub ofd: bool,
 }
 
 /// Конфликтующий замок, как его пишет `F_GETLK`: `SEEK_SET`, длина 0 — до конца.
@@ -3344,6 +3372,7 @@ struct PosixLock {
     end: i64,
     kind: i16,
     pid: i32,
+    is_ofd: bool,
 }
 
 /// Список берётся после таблицы fd и после поиска inode. Под ним таблицу
@@ -3484,7 +3513,7 @@ fn hit_of(lock: &PosixLock) -> RecHit {
         l_type: lock.kind,
         l_start: lock.start,
         l_len,
-        l_pid: lock.pid,
+        l_pid: if lock.is_ofd { -1 } else { lock.pid },
     }
 }
 
@@ -3564,7 +3593,13 @@ fn merge_owner(locks: &mut Vec<PosixLock>, owner: u64, key: &FileKey) {
     }
 }
 
-fn apply_record(owner: u64, pid: i32, get: bool, prep: Prepared) -> Result<RecAns, u64> {
+fn apply_record(
+    owner: u64,
+    pid: i32,
+    get: bool,
+    is_ofd: bool,
+    prep: Prepared,
+) -> Result<RecAns, u64> {
     if !get && prep.kind != F_UNLCK {
         let ok = if prep.kind == F_RDLCK {
             prep.allows_read
@@ -3605,6 +3640,7 @@ fn apply_record(owner: u64, pid: i32, get: bool, prep: Prepared) -> Result<RecAn
             end: prep.end,
             kind: prep.kind,
             pid,
+            is_ofd,
         });
         merge_owner(&mut locks, owner, &prep.key);
         if let Some(lock) = locks.iter_mut().find(|l| {
@@ -3620,9 +3656,10 @@ fn apply_record(owner: u64, pid: i32, get: bool, prep: Prepared) -> Result<RecAn
     Ok(RecAns::Placed)
 }
 
-/// Одна попытка POSIX-замка. Не ждёт. `get` — `F_GETLK`.
-/// `owner` — таблица fd (`Fds::lock_owner`), не tid. Одинаковый владелец
-/// свой диапазон заменяет; другой — конфликтует.
+/// Одна попытка замка диапазона. Не ждёт. `get` — `F_GETLK` или `F_OFD_GETLK`.
+/// `owner` для POSIX — таблица fd, для OFD — номер открытого описания.
+/// Одинаковый номер свой диапазон заменяет. Другой конфликтует, и POSIX
+/// с OFD конфликтуют друг с другом: номера из одного счётчика не совпадают.
 pub(crate) fn fcntl_record_in(
     fds: &Fds,
     fd: u64,
@@ -3635,7 +3672,12 @@ pub(crate) fn fcntl_record_in(
         return Err(EBADF);
     };
     let prep = prepare_record(slot, req)?;
-    apply_record(owner, pid, get, prep)
+    // Нет fd — `EBADF` выше. Канал и сокет — `EINVAL` из `prepare_record`.
+    // Ненулевой `l_pid` отвергаем только у настоящего файла или каталога.
+    if req.ofd && req.l_pid != 0 {
+        return Err(EINVAL);
+    }
+    apply_record(owner, pid, get, req.ofd, prep)
 }
 
 fn le_i16(raw: &[u8], at: usize) -> i16 {
@@ -3659,6 +3701,8 @@ fn read_rec(ptr: u64) -> Option<RecLock> {
         l_whence: le_i16(&raw, 2),
         l_start: le_i64(&raw, 8),
         l_len: le_i64(&raw, 16),
+        l_pid: i32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]),
+        ofd: false,
     })
 }
 
@@ -3686,16 +3730,29 @@ fn sys_fcntl_lock(fd: u64, cmd: u64, arg: u64) -> u64 {
         Some(v) => v,
         None => return EPERM,
     };
-    let Some(req) = read_rec(arg) else {
+    let Some(mut req) = read_rec(arg) else {
         return EFAULT;
     };
-    let get = cmd == 5 || cmd == 12;
-    let wait = cmd == 7 || cmd == 14;
+    let get = cmd == 5 || cmd == 12 || cmd == 36;
+    let wait = cmd == 7 || cmd == 14 || cmd == 38;
+    let ofd_cmd = cmd == 36 || cmd == 37 || cmd == 38;
+    req.ofd = ofd_cmd;
     let pid = i32::try_from(tid).unwrap_or(i32::MAX);
     loop {
         let rc = {
             let guard = arc.lock();
-            fcntl_record_in(&guard, fd, guard.lock_owner(), pid, get, &req)
+            // OFD: владелец — описание, пока таблица ещё взята. Канала и
+            // сокета в этом номере нет, `prepare_record` отдаст `EINVAL`.
+            let owner = if ofd_cmd {
+                guard
+                    .get(fd as usize)
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(fd_ofd_id)
+                    .unwrap_or(0)
+            } else {
+                guard.lock_owner()
+            };
+            fcntl_record_in(&guard, fd, owner, pid, get, &req)
         };
         match rc {
             Err(e) if e == EAGAIN && wait => {
@@ -5429,7 +5486,22 @@ mod tests {
             l_whence: whence,
             l_start: start,
             l_len: len,
+            l_pid: 0,
+            ofd: false,
         }
+    }
+
+    fn ofd_rec(kind: i16, whence: i16, start: i64, len: i64) -> RecLock {
+        let mut req = rec(kind, whence, start, len);
+        req.ofd = true;
+        req
+    }
+
+    fn ofd_owner(fds: &Fds, fd: u64) -> u64 {
+        fds.get(fd as usize)
+            .and_then(|slot| slot.as_ref())
+            .and_then(fd_ofd_id)
+            .unwrap_or(0)
     }
 
     #[test_case]
@@ -5694,14 +5766,16 @@ mod tests {
     #[test_case]
     fn fcntl_record_locks_a_byte_range() {
         crate::serial_print!("test fcntl_record_locks_a_byte_range... ");
-        // Верная команда без задачи — EPERM. Незнакомая, включая F_OFD_SETLK, — по-прежнему 0.
+        // Верная команда без задачи — EPERM, до чтения указателя. Незнакомая — 0.
         assert_eq!(sys_fcntl(0, 5, 0), EPERM);
         assert_eq!(sys_fcntl(0, 6, 0), EPERM);
         assert_eq!(sys_fcntl(0, 7, 0), EPERM);
         assert_eq!(sys_fcntl(0, 12, 0), EPERM);
         assert_eq!(sys_fcntl(0, 13, 0), EPERM);
         assert_eq!(sys_fcntl(0, 14, 0), EPERM);
-        assert_eq!(sys_fcntl(0, 36, 0), 0);
+        assert_eq!(sys_fcntl(0, 36, 0), EPERM);
+        assert_eq!(sys_fcntl(0, 37, 0), EPERM);
+        assert_eq!(sys_fcntl(0, 38, 0), EPERM);
         assert_eq!(sys_fcntl(0, 99, 1), 0);
 
         let wrote = crate::fs::write_canon("/fc-a", b"abcdefgh");
@@ -6043,9 +6117,18 @@ mod tests {
         crate::serial_print!("test fcntl_record_rejects_a_pipe_socket_and_epoll... ");
         let con = Fds::new(alloc::vec![Some(Fd::console(false))]);
         let con_rc = fcntl_record_in(&con, 0, con.lock_owner(), 1, false, &rec(F_WRLCK, 0, 0, 1));
+        let con_ofd = fcntl_record_in(
+            &con,
+            0,
+            ofd_owner(&con, 0),
+            1,
+            false,
+            &ofd_rec(F_WRLCK, 0, 0, 1),
+        );
         let id = push_test_pipe(false, false);
         let mut ends = Fds::new(alloc::vec![Some(Fd::Pipe { id, writable: false })]);
         let pipe_rc = fcntl_record_in(&ends, 0, ends.lock_owner(), 1, false, &rec(F_WRLCK, 0, 0, 1));
+        let pipe_ofd = fcntl_record_in(&ends, 0, 0, 1, false, &ofd_rec(F_WRLCK, 0, 0, 1));
         let obj = ends[0].take().unwrap();
         let closed = finish_close(obj, 0, 0);
         let uid = crate::net::udp_open(false);
@@ -6053,32 +6136,312 @@ mod tests {
         let udp_rc = if let Ok(id) = uid {
             let mut sock = Fds::new(alloc::vec![Some(Fd::Udp { id })]);
             let rc = fcntl_record_in(&sock, 0, sock.lock_owner(), 1, false, &rec(F_WRLCK, 0, 0, 1));
+            let ofd_rc = fcntl_record_in(&sock, 0, 0, 1, false, &ofd_rec(F_WRLCK, 0, 0, 1));
             let obj = sock[0].take().unwrap();
             let _ = finish_close(obj, 0, 0);
-            rc
+            (rc, ofd_rc)
         } else {
-            Err(EINVAL)
+            (Err(EINVAL), Err(EINVAL))
         };
         let eid = epoll_alloc();
         let ep_ok = eid.is_ok();
         let ep_rc = if let Ok(id) = eid {
             let mut ep = Fds::new(alloc::vec![Some(Fd::Epoll { id })]);
             let rc = fcntl_record_in(&ep, 0, ep.lock_owner(), 1, false, &rec(F_WRLCK, 0, 0, 1));
+            let ofd_rc = fcntl_record_in(&ep, 0, 0, 1, false, &ofd_rec(F_WRLCK, 0, 0, 1));
             let obj = ep[0].take().unwrap();
             let _ = finish_close(obj, 0, 0);
-            rc
+            (rc, ofd_rc)
         } else {
-            Err(EINVAL)
+            (Err(EINVAL), Err(EINVAL))
         };
         drop(con);
         drop(ends);
         assert_eq!(con_rc, Err(EINVAL));
+        assert_eq!(con_ofd, Err(EINVAL));
         assert_eq!(pipe_rc, Err(EINVAL));
+        assert_eq!(pipe_ofd, Err(EINVAL));
         assert_eq!(closed, 0);
         assert!(udp_ok);
-        assert_eq!(udp_rc, Err(EINVAL));
+        assert_eq!(udp_rc, (Err(EINVAL), Err(EINVAL)));
         assert!(ep_ok);
-        assert_eq!(ep_rc, Err(EINVAL));
+        assert_eq!(ep_rc, (Err(EINVAL), Err(EINVAL)));
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn fcntl_ofd_follows_the_open_description() {
+        crate::serial_print!("test fcntl_ofd_follows_the_open_description... ");
+        let wrote = crate::fs::write_canon("/ofd-a", b"abcdefgh");
+
+        let (
+            differ,
+            placed,
+            clash,
+            b_count,
+            beside,
+            replaced,
+            a_count,
+            own_get,
+            posix_blocked,
+            posix_count,
+            get_ofd,
+            ofd_cleared,
+            posix_after,
+            ofd_then,
+            get_posix,
+            bad_pid,
+            bad_count,
+            missing,
+        ) = {
+            let t = Fds::new(alloc::vec![
+                Some(file_at("/ofd-a", 2, 0)),
+                Some(file_at("/ofd-a", 2, 0)),
+            ]);
+            let id0 = ofd_owner(&t, 0);
+            let id1 = ofd_owner(&t, 1);
+            let po = t.lock_owner();
+            let differ = id0 != id1 && id0 != po && id1 != po && id0 != 0;
+            let placed = fcntl_record_in(&t, 0, id0, 4, false, &ofd_rec(F_WRLCK, 0, 0, 10));
+            let clash = fcntl_record_in(&t, 1, id1, 9, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let b_count = fcntl_record_count(id1);
+            let beside = fcntl_record_in(&t, 1, id1, 9, false, &ofd_rec(F_WRLCK, 0, 10, 1));
+            let replaced = fcntl_record_in(&t, 0, id0, 4, false, &ofd_rec(F_WRLCK, 0, 0, 10));
+            let a_count = fcntl_record_count(id0);
+            let own_get = fcntl_record_in(&t, 0, id0, 4, true, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let posix_blocked = fcntl_record_in(&t, 0, po, 7, false, &rec(F_WRLCK, 0, 0, 1));
+            let posix_count = fcntl_record_count(po);
+            let get_ofd = fcntl_record_in(&t, 0, po, 7, true, &rec(F_RDLCK, 0, 0, 1));
+            let _ = fcntl_record_in(&t, 0, id0, 4, false, &ofd_rec(F_UNLCK, 0, 0, 0));
+            let _ = fcntl_record_in(&t, 1, id1, 9, false, &ofd_rec(F_UNLCK, 0, 10, 1));
+            let ofd_cleared = fcntl_record_count(id0) + fcntl_record_count(id1);
+            let posix_after = fcntl_record_in(&t, 0, po, 7, false, &rec(F_WRLCK, 0, 0, 4));
+            let ofd_then = fcntl_record_in(&t, 1, id1, 9, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let get_posix = fcntl_record_in(&t, 1, id1, 9, true, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let mut bad = ofd_rec(F_WRLCK, 0, 20, 1);
+            bad.l_pid = 3;
+            let bad_pid = fcntl_record_in(&t, 1, id1, 9, false, &bad);
+            let bad_count = fcntl_record_count(id1);
+            let empty = Fds::new(alloc::vec![]);
+            let missing = fcntl_record_in(&empty, 3, 99, 1, false, &bad);
+            (
+                differ,
+                placed,
+                clash,
+                b_count,
+                beside,
+                replaced,
+                a_count,
+                own_get,
+                posix_blocked,
+                posix_count,
+                get_ofd,
+                ofd_cleared,
+                posix_after,
+                ofd_then,
+                get_posix,
+                bad_pid,
+                bad_count,
+                missing,
+            )
+        };
+
+        let via = {
+            let a = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let _ = fcntl_record_in(&a, 0, ofd_owner(&a, 0), 1, false, &ofd_rec(F_WRLCK, 0, 0, 0));
+            crate::fs::read_canon("/ofd-a")
+        };
+
+        let (flock_ex, ofd_ok, flock_still, flock_free, ofd_still) = {
+            let mut first = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let second = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let mut third = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let flock_ex = flock_once(&mut [&mut first], 0, 0, LOCK_EX);
+            let ofd_ok = fcntl_record_in(
+                &second,
+                0,
+                ofd_owner(&second, 0),
+                1,
+                false,
+                &ofd_rec(F_WRLCK, 0, 0, 4),
+            );
+            let flock_still = flock_once(&mut [&mut first, &mut third], 1, 0, LOCK_EX);
+            let _ = flock_once(&mut [&mut first], 0, 0, LOCK_UN);
+            let mut fourth = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let flock_free = flock_once(&mut [&mut fourth], 0, 0, LOCK_EX);
+            let fifth = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let ofd_still = fcntl_record_in(
+                &fifth,
+                0,
+                ofd_owner(&fifth, 0),
+                2,
+                false,
+                &ofd_rec(F_WRLCK, 0, 0, 1),
+            );
+            (flock_ex, ofd_ok, flock_still, flock_free, ofd_still)
+        };
+
+        let _ = crate::fs::unlink("/ofd-a");
+
+        assert_eq!(wrote, Ok(8));
+        assert!(differ);
+        assert_eq!(placed, Ok(RecAns::Placed));
+        assert_eq!(clash, Err(EAGAIN));
+        assert_eq!(b_count, 0);
+        assert_eq!(beside, Ok(RecAns::Placed));
+        assert_eq!(replaced, Ok(RecAns::Placed));
+        assert_eq!(a_count, 1);
+        assert_eq!(own_get, Ok(RecAns::Clear));
+        assert_eq!(posix_blocked, Err(EAGAIN));
+        assert_eq!(posix_count, 0);
+        assert_eq!(
+            get_ofd,
+            Ok(RecAns::Blocked(RecHit {
+                l_type: F_WRLCK,
+                l_start: 0,
+                l_len: 10,
+                l_pid: -1,
+            }))
+        );
+        assert_eq!(ofd_cleared, 0);
+        assert_eq!(posix_after, Ok(RecAns::Placed));
+        assert_eq!(ofd_then, Err(EAGAIN));
+        assert_eq!(
+            get_posix,
+            Ok(RecAns::Blocked(RecHit {
+                l_type: F_WRLCK,
+                l_start: 0,
+                l_len: 4,
+                l_pid: 7,
+            }))
+        );
+        assert_eq!(bad_pid, Err(EINVAL));
+        assert_eq!(bad_count, 0);
+        assert_eq!(missing, Err(EBADF));
+        assert_eq!(via.as_deref(), Some(&b"abcdefgh"[..]));
+        assert_eq!(flock_ex, 0);
+        assert_eq!(ofd_ok, Ok(RecAns::Placed));
+        assert_eq!(flock_still, EWOULDBLOCK);
+        assert_eq!(flock_free, 0);
+        assert_eq!(ofd_still, Err(EAGAIN));
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn fcntl_ofd_lives_until_the_last_close() {
+        crate::serial_print!("test fcntl_ofd_lives_until_the_last_close... ");
+        let wrote = crate::fs::write_canon("/ofd-a", b"abcdefgh");
+        let wrote_b = crate::fs::write_canon("/ofd-b", b"zz");
+
+        let (
+            same,
+            placed,
+            shared_set,
+            count,
+            blocked,
+            posix_kept,
+            other_file,
+            after_dup,
+            ofd_left,
+            posix_left,
+            after_last,
+        ) = {
+            let mut t = Fds::new(alloc::vec![
+                Some(file_at("/ofd-a", 2, 0)),
+                Some(file_at("/ofd-b", 2, 0)),
+            ]);
+            let duped = t[0].as_ref().unwrap().clone_fd();
+            t.push(Some(duped));
+            let id0 = ofd_owner(&t, 0);
+            let id2 = ofd_owner(&t, 2);
+            let po = t.lock_owner();
+            let same = id0 == id2 && id0 != 0;
+            let placed = fcntl_record_in(&t, 0, id0, 1, false, &ofd_rec(F_WRLCK, 0, 0, 4));
+            let shared_set = fcntl_record_in(&t, 2, id2, 1, false, &ofd_rec(F_WRLCK, 0, 0, 4));
+            let count = fcntl_record_count(id0);
+            let _ = fcntl_record_in(&t, 0, po, 1, false, &rec(F_WRLCK, 0, 4, 4));
+            let other = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let oid = ofd_owner(&other, 0);
+            let blocked = fcntl_record_in(&other, 0, oid, 2, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let obj = t[1].take().unwrap();
+            let _ = finish_close(obj, 1, po);
+            let posix_kept = fcntl_record_count(po);
+            let other_file = fcntl_record_count(id0);
+            let obj = t[2].take().unwrap();
+            let _ = finish_close(obj, 2, po);
+            let after_dup = fcntl_record_in(&other, 0, oid, 2, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let ofd_left = fcntl_record_count(id0);
+            let posix_left = fcntl_record_count(po);
+            let obj = t[0].take().unwrap();
+            let _ = finish_close(obj, 0, po);
+            let after_last = fcntl_record_in(&other, 0, oid, 2, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            (
+                same,
+                placed,
+                shared_set,
+                count,
+                blocked,
+                posix_kept,
+                other_file,
+                after_dup,
+                ofd_left,
+                posix_left,
+                after_last,
+            )
+        };
+
+        let (shared, child_set, parent_set, fork_count, fork_blocked, after_child, after_parent) = {
+            let mut parent = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let mut child = parent.clone_for_fork();
+            let idp = ofd_owner(&parent, 0);
+            let idc = ofd_owner(&child, 0);
+            let shared = idp == idc && parent.lock_owner() != child.lock_owner();
+            let child_set = fcntl_record_in(&child, 0, idc, 2, false, &ofd_rec(F_WRLCK, 0, 0, 4));
+            let parent_set = fcntl_record_in(&parent, 0, idp, 1, false, &ofd_rec(F_WRLCK, 0, 0, 4));
+            let fork_count = fcntl_record_count(idp);
+            let other = Fds::new(alloc::vec![Some(file_at("/ofd-a", 2, 0))]);
+            let oid = ofd_owner(&other, 0);
+            let fork_blocked = fcntl_record_in(&other, 0, oid, 3, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let obj = child[0].take().unwrap();
+            let _ = finish_close(obj, 0, child.lock_owner());
+            let after_child = fcntl_record_in(&other, 0, oid, 3, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            let obj = parent[0].take().unwrap();
+            let _ = finish_close(obj, 0, parent.lock_owner());
+            let after_parent = fcntl_record_in(&other, 0, oid, 3, false, &ofd_rec(F_WRLCK, 0, 0, 1));
+            (
+                shared,
+                child_set,
+                parent_set,
+                fork_count,
+                fork_blocked,
+                after_child,
+                after_parent,
+            )
+        };
+
+        let _ = crate::fs::unlink("/ofd-a");
+        let _ = crate::fs::unlink("/ofd-b");
+
+        assert_eq!(wrote, Ok(8));
+        assert_eq!(wrote_b, Ok(2));
+        assert!(same);
+        assert_eq!(placed, Ok(RecAns::Placed));
+        assert_eq!(shared_set, Ok(RecAns::Placed));
+        assert_eq!(count, 1);
+        assert_eq!(blocked, Err(EAGAIN));
+        assert_eq!(posix_kept, 1);
+        assert_eq!(other_file, 1);
+        assert_eq!(after_dup, Err(EAGAIN));
+        assert_eq!(ofd_left, 1);
+        assert_eq!(posix_left, 0);
+        assert_eq!(after_last, Ok(RecAns::Placed));
+        assert!(shared);
+        assert_eq!(child_set, Ok(RecAns::Placed));
+        assert_eq!(parent_set, Ok(RecAns::Placed));
+        assert_eq!(fork_count, 1);
+        assert_eq!(fork_blocked, Err(EAGAIN));
+        assert_eq!(after_child, Err(EAGAIN));
+        assert_eq!(after_parent, Ok(RecAns::Placed));
         crate::serial_println!("[ok]");
     }
 }
