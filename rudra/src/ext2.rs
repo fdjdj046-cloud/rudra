@@ -16,7 +16,8 @@
 //! Запись такого тома — `EROFS`. `link` добавляет имя к тому же inode и
 //! увеличивает `i_links_count`; каталог — `EPERM`, счётчик 65535 — `EMLINK`.
 //! `truncate` ставит `i_size`: усечение обнуляет хвост блока и отдаёт
-//! следующие блоки, рост оставляет дыру. `symlink` создаёт inode `0120777`:
+//! следующие блоки, рост оставляет дыру. `fallocate` занимает недостающие
+//! блоки диапазона и при ошибке отдаёт только их. `symlink` создаёт inode `0120777`:
 //! цель короче 60 байт лежит в `i_block`, длинная — в блоках.
 //! Журнал с `RECOVER` проигрывается в память
 //! и диск не меняет: суперблок jbd2 v2, revoke, 64bit и csum v3. `s_start == 0`
@@ -356,6 +357,43 @@ pub fn max_file_len() -> Option<u64> {
 /// `Inval`. Длиннее `TRUNC_CAP` или `max_span` — `FBig`, диск не меняется.
 pub fn truncate(path: &str, len: u64) -> Result<(), FsError> {
     with_vol(|v| v.truncate_at(path, len)).unwrap_or(Err(FsError::Io))
+}
+
+/// Занять дыры в `[start, end)` и, если `grow_to` больше текущего размера,
+/// поставить его. Уже занятый блок не затирается. Новый блок пишется нулями.
+/// Неудача освобождает только блоки этого вызова и возвращает прежние указатели.
+pub fn allocate_span(
+    path: &str,
+    start: u64,
+    end: u64,
+    grow_to: Option<u64>,
+) -> Result<(), FsError> {
+    with_vol(|v| v.allocate_span_at(path, start, end, grow_to)).unwrap_or(Err(FsError::Io))
+}
+
+/// Занулить `[start, end)` внутри файла. Размер не меняется. Блок отдаётся,
+/// только если все байты файла в нём лежат в диапазоне. Дыра и так нулевая.
+pub fn punch_span(path: &str, start: u64, end: u64) -> Result<(), FsError> {
+    with_vol(|v| v.punch_span_at(path, start, end)).unwrap_or(Err(FsError::Io))
+}
+
+/// Номер блока данных логического `iblock`. `Some(0)` — дыра. Нет пути — `None`.
+pub fn mapped_block(path: &str, iblock: u32) -> Option<u32> {
+    with_vol(|v| {
+        let ino = v.lookup(path).ok()?;
+        let inode = v.read_inode(ino).ok()?;
+        match v.map_block(ino, &inode, iblock) {
+            Ok(b) => Some(b as u32),
+            Err(_) => None,
+        }
+    })
+    .flatten()
+}
+
+/// Сколько блоков свободно по битовой карте в памяти. Для проверки отката.
+#[cfg(test)]
+pub(crate) fn test_free_blocks() -> Option<u32> {
+    with_vol(|v| Some(v.free_blocks)).flatten()
 }
 
 pub fn rename(old: &str, new: &str) -> Result<(), FsError> {
@@ -1353,6 +1391,376 @@ impl Vol {
         let sectors = self.block_sectors(inode)?;
         put_u32(inode, 28, sectors);
         self.write_inode(ino, inode)
+    }
+
+    /// Вернуть указатели и битовую карту, какими они были до этого `fallocate`.
+    /// Новый косвенный блок освобождается один раз и в список данных не входит.
+    fn undo_alloc(
+        &mut self,
+        ino: u32,
+        inode: &mut [u8],
+        saved_direct: &[u32; 12],
+        saved_sib: u32,
+        saved_indirect: &Option<Vec<u8>>,
+        saved_size: u32,
+        saved_ctime: u32,
+        saved_blocks: u32,
+        fresh: &[u32],
+        fresh_sib: Option<u32>,
+    ) -> Result<(), FsError> {
+        for &b in fresh {
+            self.free_block(b);
+        }
+        if let Some(b) = fresh_sib {
+            self.free_block(b);
+        }
+        for i in 0..12 {
+            put_u32(inode, 40 + i * 4, saved_direct[i]);
+        }
+        put_u32(inode, 40 + 48, saved_sib);
+        put_u32(inode, 4, saved_size);
+        put_u32(inode, 20, saved_ctime);
+        put_u32(inode, 28, saved_blocks);
+        if saved_sib != 0 {
+            if let Some(buf) = saved_indirect {
+                self.write_block(saved_sib, buf)?;
+            }
+        }
+        self.write_inode(ino, inode)?;
+        self.flush()
+    }
+
+    fn regular_file(&self, path: &str) -> Result<(u32, Vec<u8>), FsError> {
+        self.ro()?;
+        if path.is_empty() {
+            return Err(FsError::NoEnt);
+        }
+        let ino = self.lookup(path)?;
+        let inode = self.read_inode(ino)?;
+        let typ = get_u16(&inode, 0) & 0xF000;
+        if typ == 0x4000 {
+            return Err(FsError::IsDir);
+        }
+        if typ != 0x8000 && typ != 0 {
+            return Err(FsError::Inval);
+        }
+        if get_u32(&inode, 32) & EXTENTS_FL != 0 {
+            return Err(FsError::NotSup);
+        }
+        Ok((ino, inode))
+    }
+
+    /// Занять дыры `[start, end)` в пределах нового размера. `grow_to` больше
+    /// старого размера становится `i_size` только после успешного занятия.
+    /// Блок, который уже был, не обнуляется. Двойной косвенный не выделяется.
+    fn allocate_span_at(
+        &mut self,
+        path: &str,
+        start: u64,
+        end: u64,
+        grow_to: Option<u64>,
+    ) -> Result<(), FsError> {
+        let (ino, mut inode) = self.regular_file(path)?;
+        let limit = self.max_span().min(crate::fs::TRUNC_CAP);
+        let old = inode_bytes(&inode);
+        let new_size = grow_to.filter(|n| *n > old).unwrap_or(old);
+        if new_size > limit {
+            return Err(FsError::FBig);
+        }
+        // Пустой диапазон ничего не занимает и размер не растит. Вызов с
+        // `start >= end` бывает, когда диапазон целиком за текущим `i_size`,
+        // а резерв за концом файла это ядро не обещает.
+        if start >= end {
+            return Ok(());
+        }
+        let cover_end = end.min(new_size);
+        let saved_size = get_u32(&inode, 4);
+        let saved_ctime = get_u32(&inode, 20);
+        let saved_blocks = get_u32(&inode, 28);
+        let mut saved_direct = [0u32; 12];
+        for i in 0..12 {
+            saved_direct[i] = get_u32(&inode, 40 + i * 4);
+        }
+        let saved_sib = get_u32(&inode, 40 + 48);
+        let saved_indirect = if saved_sib != 0 {
+            let mut buf = vec![0u8; self.block_size];
+            self.read_block(saved_sib, &mut buf)?;
+            Some(buf)
+        } else {
+            None
+        };
+        let mut fresh: Vec<u32> = Vec::new();
+        let mut fresh_sib = None;
+        let mut indirect = saved_indirect.clone();
+        let mut indirect_dirty = false;
+        let bs = self.block_size as u64;
+        if start < cover_end {
+            let first = (start / bs) as u32;
+            let last = ((cover_end - 1) / bs) as u32;
+            if last >= 12 + self.ptrs() {
+                return Err(FsError::FBig);
+            }
+            if last >= 12 && indirect.is_none() {
+                let b = match self.alloc_block() {
+                    Ok(b) => b,
+                    Err(e) => return Err(e),
+                };
+                fresh_sib = Some(b);
+                put_u32(&mut inode, 40 + 48, b);
+                indirect = Some(vec![0u8; self.block_size]);
+                indirect_dirty = true;
+            }
+            for ib in first..=last {
+                let existing = if ib < 12 {
+                    get_u32(&inode, 40 + ib as usize * 4)
+                } else {
+                    let Some(buf) = indirect.as_ref() else {
+                        return self
+                            .undo_alloc(
+                                ino,
+                                &mut inode,
+                                &saved_direct,
+                                saved_sib,
+                                &saved_indirect,
+                                saved_size,
+                                saved_ctime,
+                                saved_blocks,
+                                &fresh,
+                                fresh_sib,
+                            )
+                            .and(Err(FsError::Io));
+                    };
+                    get_u32(buf, (ib - 12) as usize * 4)
+                };
+                if existing != 0 {
+                    continue;
+                }
+                let b = match self.alloc_block() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return self
+                            .undo_alloc(
+                                ino,
+                                &mut inode,
+                                &saved_direct,
+                                saved_sib,
+                                &saved_indirect,
+                                saved_size,
+                                saved_ctime,
+                                saved_blocks,
+                                &fresh,
+                                fresh_sib,
+                            )
+                            .and(Err(e));
+                    }
+                };
+                fresh.push(b);
+                let zeros = vec![0u8; self.block_size];
+                if let Err(e) = self.write_block(b, &zeros) {
+                    return self
+                        .undo_alloc(
+                            ino,
+                            &mut inode,
+                            &saved_direct,
+                            saved_sib,
+                            &saved_indirect,
+                            saved_size,
+                            saved_ctime,
+                            saved_blocks,
+                            &fresh,
+                            fresh_sib,
+                        )
+                        .and(Err(e));
+                }
+                if ib < 12 {
+                    put_u32(&mut inode, 40 + ib as usize * 4, b);
+                } else {
+                    let Some(buf) = indirect.as_mut() else {
+                        return self
+                            .undo_alloc(
+                                ino,
+                                &mut inode,
+                                &saved_direct,
+                                saved_sib,
+                                &saved_indirect,
+                                saved_size,
+                                saved_ctime,
+                                saved_blocks,
+                                &fresh,
+                                fresh_sib,
+                            )
+                            .and(Err(FsError::Io));
+                    };
+                    put_u32(buf, (ib - 12) as usize * 4, b);
+                    indirect_dirty = true;
+                }
+            }
+        }
+        if indirect_dirty {
+            let sib = get_u32(&inode, 40 + 48);
+            let Some(buf) = indirect.as_ref() else {
+                return Err(FsError::Io);
+            };
+            if let Err(e) = self.write_block(sib, buf) {
+                return self
+                    .undo_alloc(
+                        ino,
+                        &mut inode,
+                        &saved_direct,
+                        saved_sib,
+                        &saved_indirect,
+                        saved_size,
+                        saved_ctime,
+                        saved_blocks,
+                        &fresh,
+                        fresh_sib,
+                    )
+                    .and(Err(e));
+            }
+        }
+        if new_size > old {
+            self.set_isize(&mut inode, new_size);
+        }
+        let changed = new_size > old || !fresh.is_empty() || fresh_sib.is_some();
+        if !changed {
+            return Ok(());
+        }
+        let sectors = match self.block_sectors(&inode) {
+            Ok(n) => n,
+            Err(e) => {
+                return self
+                    .undo_alloc(
+                        ino,
+                        &mut inode,
+                        &saved_direct,
+                        saved_sib,
+                        &saved_indirect,
+                        saved_size,
+                        saved_ctime,
+                        saved_blocks,
+                        &fresh,
+                        fresh_sib,
+                    )
+                    .and(Err(e));
+            }
+        };
+        put_u32(&mut inode, 28, sectors);
+        if let Err(e) = self.write_inode(ino, &inode) {
+            return self
+                .undo_alloc(
+                    ino,
+                    &mut inode,
+                    &saved_direct,
+                    saved_sib,
+                    &saved_indirect,
+                    saved_size,
+                    saved_ctime,
+                    saved_blocks,
+                    &fresh,
+                    fresh_sib,
+                )
+                .and(Err(e));
+        }
+        if let Err(e) = self.flush() {
+            return self
+                .undo_alloc(
+                    ino,
+                    &mut inode,
+                    &saved_direct,
+                    saved_sib,
+                    &saved_indirect,
+                    saved_size,
+                    saved_ctime,
+                    saved_blocks,
+                    &fresh,
+                    fresh_sib,
+                )
+                .and(Err(e));
+        }
+        Ok(())
+    }
+
+    /// Занулить пересечение `[start, end)` с файлом. `i_size` не трогается.
+    /// Целиком накрытый блок освобождается, частичный затирается на месте.
+    fn punch_span_at(&mut self, path: &str, start: u64, end: u64) -> Result<(), FsError> {
+        let (ino, mut inode) = self.regular_file(path)?;
+        let size = inode_bytes(&inode);
+        if start >= end || start >= size {
+            return Ok(());
+        }
+        let punch_end = end.min(size);
+        let bs = self.block_size as u64;
+        let first = (start / bs) as u32;
+        let last = ((punch_end - 1) / bs) as u32;
+        if last >= 12 + self.ptrs() {
+            return Err(FsError::FBig);
+        }
+        let sib = get_u32(&inode, 40 + 48);
+        let mut indirect = if last >= 12 && sib != 0 {
+            let mut buf = vec![0u8; self.block_size];
+            self.read_block(sib, &mut buf)?;
+            Some(buf)
+        } else {
+            None
+        };
+        let mut indirect_dirty = false;
+        let mut touched = false;
+        for ib in first..=last {
+            let bstart = ib as u64 * bs;
+            let file_limit = (bstart + bs).min(size);
+            let full = bstart >= start && file_limit <= end;
+            let ptr = if ib < 12 {
+                get_u32(&inode, 40 + ib as usize * 4)
+            } else {
+                match indirect.as_ref() {
+                    Some(buf) => get_u32(buf, (ib - 12) as usize * 4),
+                    None => 0,
+                }
+            };
+            if ptr == 0 {
+                continue;
+            }
+            if full {
+                self.free_block(ptr);
+                if ib < 12 {
+                    put_u32(&mut inode, 40 + ib as usize * 4, 0);
+                } else if let Some(buf) = indirect.as_mut() {
+                    put_u32(buf, (ib - 12) as usize * 4, 0);
+                    indirect_dirty = true;
+                }
+                touched = true;
+            } else {
+                let mut blk = vec![0u8; self.block_size];
+                self.read_block(ptr, &mut blk)?;
+                let z0 = (start.max(bstart) - bstart) as usize;
+                let z1 = (end.min(file_limit) - bstart) as usize;
+                if z0 < z1 {
+                    blk[z0..z1].fill(0);
+                    self.write_block(ptr, &blk)?;
+                    touched = true;
+                }
+            }
+        }
+        if let Some(buf) = indirect.as_ref() {
+            let n = self.ptrs() as usize;
+            let any = (0..n).any(|i| get_u32(buf, i * 4) != 0);
+            if any {
+                if indirect_dirty {
+                    self.write_block(sib, buf)?;
+                }
+            } else if sib != 0 {
+                self.free_block(sib);
+                put_u32(&mut inode, 40 + 48, 0);
+                touched = true;
+            }
+        }
+        if !touched {
+            return Ok(());
+        }
+        let sectors = self.block_sectors(&inode)?;
+        put_u32(&mut inode, 28, sectors);
+        self.write_inode(ino, &inode)?;
+        self.flush()
     }
 
     fn truncate_at(&mut self, path: &str, len: u64) -> Result<(), FsError> {
@@ -4469,6 +4877,152 @@ mod tests {
         assert_eq!(same, Ok(RecAns::Placed));
         assert_eq!(posix, Err(linux::EAGAIN));
         assert_eq!(other, Ok(RecAns::Placed));
+        assert!(!mounted());
+        serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn fallocate_allocates_ext2_blocks() {
+        serial_print!("test fallocate_allocates_ext2_blocks... ");
+        use crate::fs;
+        use crate::linux::{self, Fds};
+
+        fn held(name: &str) -> Fds {
+            Fds::new(alloc::vec![Some(linux::Fd::File {
+                name: alloc::string::String::from(name),
+                offset: 7,
+                accmode: 2,
+                append: true,
+                nonblock: false,
+                dirty: None,
+                ofd: linux::fresh_ofd(),
+            })])
+        }
+
+        assert_eq!(mount_memory(tiny_ext2(false)), Ok(()));
+        let free_before = test_free_blocks();
+        let mut full = held("/full");
+        let big = linux::fallocate_fds(&mut [&mut full], 0, 0, 0, 0, 60 * 1024);
+        let full_size = fs::size_of("/full");
+        let full_b0 = mapped_block("/full", 0);
+        let free_after = test_free_blocks();
+        drop(full);
+
+        let mut fa = held("/a");
+        let too_big = linux::fallocate_fds(&mut [&mut fa], 0, 0, 0, 0, 300_000);
+        let size_same = fs::size_of("/a");
+        let grew = linux::fallocate_fds(&mut [&mut fa], 0, 0, 0, 2048, 52);
+        let size_grew = fs::size_of("/a");
+        let mut head = [0u8; 4];
+        let nhead = fs::read_at("/a", 0, &mut head);
+        let mut at = [0u8; 4];
+        let nat = fs::read_at("/a", 2048, &mut at);
+        let b0 = mapped_block("/a", 0);
+        let b1 = mapped_block("/a", 1);
+        let b2 = mapped_block("/a", 2);
+        let off = match &fa[0] {
+            Some(linux::Fd::File { offset, .. }) => *offset,
+            _ => 0,
+        };
+        let keep_past = linux::fallocate_fds(
+            &mut [&mut fa],
+            0,
+            0,
+            linux::FALLOC_FL_KEEP_SIZE,
+            2100,
+            10,
+        );
+        let size_keep = fs::size_of("/a");
+        let keep_hole = linux::fallocate_fds(
+            &mut [&mut fa],
+            0,
+            0,
+            linux::FALLOC_FL_KEEP_SIZE,
+            1024,
+            50,
+        );
+        let b1_kept = mapped_block("/a", 1);
+        let size_kept = fs::size_of("/a");
+        let punch = linux::fallocate_fds(
+            &mut [&mut fa],
+            0,
+            0,
+            linux::FALLOC_FL_KEEP_SIZE | linux::FALLOC_FL_PUNCH_HOLE,
+            2048,
+            1024,
+        );
+        let b2_punched = mapped_block("/a", 2);
+        let size_punched = fs::size_of("/a");
+        let mut head_p = [0u8; 4];
+        let nhead_p = fs::read_at("/a", 0, &mut head_p);
+        let indirect = linux::fallocate_fds(&mut [&mut fa], 0, 0, 0, 13 * 1024, 16);
+        let size_ind = fs::size_of("/a");
+        let hole12 = mapped_block("/a", 12);
+        let block13 = mapped_block("/a", 13);
+        let linked = fs::link("/a", "/fa-b");
+        let size_b = fs::size_of("/fa-b");
+        let mut via = [0u8; 4];
+        let nvia = fs::read_at("/fa-b", 0, &mut via);
+        drop(fa);
+        unmount_memory();
+
+        let mut img = tiny_ext2(false);
+        let index = 11usize;
+        let per = 1024 / 128;
+        let flag_at = (5 + index / per) * 1024 + (index % per) * 128;
+        put_u32(&mut img, flag_at + 32, EXTENTS_FL);
+        assert_eq!(mount_memory(img), Ok(()));
+        let mut ex = held("/a");
+        let extent = linux::fallocate_fds(&mut [&mut ex], 0, 0, 0, 0, 10);
+        let extent_size = fs::size_of("/a");
+        drop(ex);
+        unmount_memory();
+
+        assert_eq!(mount_memory(tiny_ext2(true)), Ok(()));
+        let mut ro = held("/a");
+        let rofs = linux::fallocate_fds(&mut [&mut ro], 0, 0, 0, 0, 10);
+        let ro_size = fs::size_of("/a");
+        drop(ro);
+        unmount_memory();
+
+        assert_eq!(big, linux::ENOSPC);
+        assert_eq!(full_size, 0);
+        assert_eq!(full_b0, Some(0));
+        assert_eq!(free_before, free_after);
+        assert_eq!(too_big, linux::EFBIG);
+        assert_eq!(size_same, 4);
+        assert_eq!(grew, 0);
+        assert_eq!(size_grew, 2100);
+        assert_eq!(nhead, 4);
+        assert_eq!(&head, b"data");
+        assert_eq!(nat, 4);
+        assert_eq!(at, [0, 0, 0, 0]);
+        assert_eq!(b0, Some(10));
+        assert_eq!(b1, Some(0));
+        assert!(b2.is_some_and(|b| b != 0));
+        assert_eq!(off, 7);
+        assert_eq!(keep_past, linux::EOPNOTSUPP);
+        assert_eq!(size_keep, 2100);
+        assert_eq!(keep_hole, 0);
+        assert!(b1_kept.is_some_and(|b| b != 0));
+        assert_eq!(size_kept, 2100);
+        assert_eq!(punch, 0);
+        assert_eq!(b2_punched, Some(0));
+        assert_eq!(size_punched, 2100);
+        assert_eq!(nhead_p, 4);
+        assert_eq!(&head_p, b"data");
+        assert_eq!(indirect, 0);
+        assert_eq!(size_ind, 13 * 1024 + 16);
+        assert_eq!(hole12, Some(0));
+        assert!(block13.is_some_and(|b| b != 0));
+        assert_eq!(linked, Ok(()));
+        assert_eq!(size_b, 13 * 1024 + 16);
+        assert_eq!(nvia, 4);
+        assert_eq!(&via, b"data");
+        assert_eq!(extent, linux::EOPNOTSUPP);
+        assert_eq!(extent_size, 4);
+        assert_eq!(rofs, linux::EROFS);
+        assert_eq!(ro_size, 4);
         assert!(!mounted());
         serial_println!("[ok]");
     }

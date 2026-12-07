@@ -48,6 +48,11 @@
 //! открытие конфликтует, снимает последнее закрытие. С POSIX-замком
 //! конфликтует. `F_GETLK` такого замка пишет `l_pid` -1, ненулевой `l_pid`
 //! запроса — `EINVAL`. `F_OFD_SETLKW` ждёт. `flock` его не видит.
+//! `fallocate` занимает байты диапазона. Режим 0 растит файл нулями и на ext2
+//! берёт под них блоки: дыра перед диапазоном остаётся дырой. `KEEP_SIZE`
+//! размер не меняет, диапазон за концом файла — `EOPNOTSUPP`. `PUNCH_HOLE`
+//! вместе с `KEEP_SIZE` зануляет байты внутри файла и размер не меняет.
+//! Другой режим — `EOPNOTSUPP`.
 //! `F_SETFL` хранит `O_APPEND` у файла и `O_NONBLOCK` у описания. Чужой бит —
 //! `EINVAL` до поиска fd. `O_APPEND` на канале, сокете, консоли, каталоге и
 //! epoll — `EINVAL`. Канал с `O_NONBLOCK` отдаёт `EAGAIN`, когда читать нечего
@@ -820,6 +825,7 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         74 | 75 => sys_fsync(a1),
         76 => sys_truncate(a1, a2),
         77 => sys_ftruncate(a1, a2),
+        285 => sys_fallocate(a1, a2, a3, a4),
         78 | 217 => sys_getdents64(a1, a2, a3),
         79 => {
             // getcwd
@@ -2385,6 +2391,186 @@ fn resize_dirty_in(fds: &mut Fds, path: &str, len: usize) {
 #[cfg(test)]
 pub(crate) fn test_fit_dirty(fds: &mut Fds, path: &str, len: usize) {
     resize_dirty_in(fds, path, len);
+}
+
+pub(crate) const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+pub(crate) const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+
+fn falloc_mode_ok(mode: i32) -> bool {
+    mode == 0
+        || mode == FALLOC_FL_KEEP_SIZE
+        || mode == (FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)
+}
+
+/// Дополнить грязный образ нулями. Более длинный не ужимать: `close` пишет
+/// его целиком и стёр бы хвост, который `fallocate` не трогал.
+fn grow_dirty_in(fds: &mut Fds, path: &str, len: usize) {
+    for slot in fds.iter_mut().flatten() {
+        if let Fd::File {
+            name,
+            dirty: Some(data),
+            ..
+        } = slot
+        {
+            if same_file(path, name) && data.len() < len {
+                data.resize(len, 0);
+            }
+        }
+    }
+}
+
+fn punch_dirty_in(fds: &mut Fds, path: &str, start: u64, end: u64) {
+    for slot in fds.iter_mut().flatten() {
+        if let Fd::File {
+            name,
+            dirty: Some(data),
+            ..
+        } = slot
+        {
+            if !same_file(path, name) {
+                continue;
+            }
+            let from = (start as usize).min(data.len());
+            let to = (end as usize).min(data.len());
+            if from < to {
+                data[from..to].fill(0);
+            }
+        }
+    }
+}
+
+/// `fallocate` по уже взятым таблицам. Смещение fd не двигается.
+/// Плохой `offset`/`len` — `EINVAL` до поиска fd. Чужой режим — `EOPNOTSUPP`
+/// после того, как номер нашёлся. Каталог — `EISDIR`, канал — `ESPIPE`,
+/// сокет, консоль и epoll — `ENODEV`. Не файл для записи — `EBADF`.
+pub(crate) fn fallocate_fds(
+    tables: &mut [&mut Fds],
+    which: usize,
+    fd: u64,
+    mode: i32,
+    offset: i64,
+    len: i64,
+) -> u64 {
+    if offset < 0 || len <= 0 {
+        return EINVAL;
+    }
+    let name = {
+        let Some(table) = tables.get(which) else {
+            return EBADF;
+        };
+        let Some(slot) = table.get(fd as usize).and_then(|s| s.as_ref()) else {
+            return EBADF;
+        };
+        if !falloc_mode_ok(mode) {
+            return EOPNOTSUPP;
+        }
+        match slot {
+            Fd::File { accmode: 0, .. } => return EBADF,
+            Fd::File { name, .. } => name.clone(),
+            Fd::Dir { .. } => return EISDIR,
+            Fd::Pipe { .. } => return ESPIPE,
+            _ => return ENODEV,
+        }
+    };
+    let end = match offset.checked_add(len) {
+        Some(n) if n >= 0 => n as u64,
+        _ => return EFBIG,
+    };
+    if end > DIRTY_CAP as u64 {
+        return EFBIG;
+    }
+    if let Some(span) = crate::ext2::max_file_len() {
+        if end > span.min(crate::fs::TRUNC_CAP) {
+            return EFBIG;
+        }
+    } else if end > crate::fs::TRUNC_CAP {
+        return EFBIG;
+    }
+    let store = crate::fs::size_of(&name);
+    if store < 0 {
+        return ENOENT;
+    }
+    let store = store as u64;
+    let mut logical = store;
+    for table in tables.iter() {
+        for slot in table.iter().flatten() {
+            if let Fd::File {
+                name: n,
+                dirty: Some(data),
+                ..
+            } = slot
+            {
+                if same_file(&name, n) {
+                    logical = logical.max(data.len() as u64);
+                }
+            }
+        }
+    }
+    let start = offset as u64;
+    if mode == FALLOC_FL_KEEP_SIZE && end > logical {
+        return EOPNOTSUPP;
+    }
+    let punched = mode == (FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE);
+    let r = if mode == 0 && end > logical {
+        crate::fs::fallocate_grow(&name, start, end)
+    } else if punched {
+        if start >= store {
+            Ok(())
+        } else {
+            crate::fs::fallocate_punch(&name, start, end.min(store))
+        }
+    } else if start >= store {
+        Ok(())
+    } else {
+        crate::fs::fallocate_keep(&name, start, end.min(store))
+    };
+    if let Err(e) = r {
+        return fs_err(e);
+    }
+    if mode == 0 && end > logical {
+        let n = end as usize;
+        for table in tables.iter_mut() {
+            grow_dirty_in(table, &name, n);
+        }
+    } else if punched {
+        for table in tables.iter_mut() {
+            punch_dirty_in(table, &name, start, end);
+        }
+    }
+    0
+}
+
+/// Таблицы fd берутся до хранилища, как у `truncate`. Пустой вызов без
+/// задачи — `EPERM`. Отрицательное смещение и нулевая длина — `EINVAL` раньше.
+fn sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> u64 {
+    let offset = offset as i64;
+    let len = len as i64;
+    if offset < 0 || len <= 0 {
+        return EINVAL;
+    }
+    let Some(mine) = task::with_current_task(|t| t.fds.clone()) else {
+        return EPERM;
+    };
+    let mut tables = task::fd_tables();
+    tables.sort_by_key(|t| Arc::as_ptr(t) as usize);
+    tables.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    let Some(which) = tables.iter().position(|t| Arc::ptr_eq(t, &mine)) else {
+        return EPERM;
+    };
+    let mut guards = Vec::new();
+    for t in &tables {
+        guards.push(t.lock());
+    }
+    let mut refs = Vec::new();
+    for g in guards.iter_mut() {
+        refs.push(&mut **g);
+    }
+    let mode = if mode > i32::MAX as u64 {
+        -1
+    } else {
+        mode as i32
+    };
+    fallocate_fds(&mut refs, which, fd, mode, offset, len)
 }
 
 /// `fsync` и `fdatasync`. Отдельной метаданной нет, поэтому оба пишут
@@ -5241,6 +5427,197 @@ mod tests {
         crate::serial_println!("[ok]");
     }
 
+    #[test_case]
+    fn fallocate_extends_and_punches_a_dirty_image() {
+        crate::serial_print!("test fallocate_extends_and_punches_a_dirty_image... ");
+        assert_eq!(sys_fallocate(0, 0, 0, 0), EINVAL);
+        assert_eq!(sys_fallocate(0, 0, (-1i64) as u64, 1), EINVAL);
+        assert_eq!(sys_fallocate(0, 0, 0, 1), EPERM);
+        assert_eq!(sys_fallocate(0, u64::MAX, 0, 1), EPERM);
+
+        assert!(crate::fs::write_path(b"/fa-dirty", b"abcdef") > 0);
+        let (
+            ro,
+            dir_small,
+            dir_huge,
+            missing,
+            bad_mode,
+            punch_bare,
+            overflow,
+            too_big,
+            size_after_bad,
+            within,
+            size_within,
+            dirty_within,
+            keep,
+            size_keep,
+            keep_past,
+            size_keep_past,
+            dirty_keep_past,
+            grew,
+            size_grew,
+            dirty_grew,
+            punch,
+            size_punch,
+            dirty_punch,
+            off,
+            past,
+            closed,
+            stored,
+            deleted,
+        ) = {
+            let mut fds = Fds::new(alloc::vec![
+                Some(Fd::File {
+                    name: "/fa-dirty".into(),
+                    offset: 0,
+                    accmode: 0,
+                    append: false,
+                    nonblock: false,
+                    dirty: None,
+                    ofd: fresh_ofd(),
+                }),
+                Some(Fd::Dir {
+                    prefix: "/fa-dir".into(),
+                    idx: 0,
+                    nonblock: false,
+                    ofd: fresh_ofd(),
+                }),
+                Some(Fd::File {
+                    name: "/fa-dirty".into(),
+                    offset: 9,
+                    accmode: 1,
+                    append: true,
+                    nonblock: false,
+                    dirty: Some(alloc::vec![
+                        b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H',
+                    ]),
+                    ofd: fresh_ofd(),
+                }),
+            ]);
+            let call = |fds: &mut Fds, fd, mode, at, n| {
+                fallocate_fds(&mut [fds], 0, fd, mode, at, n)
+            };
+            let ro = call(&mut fds, 0, 0, 0, 1);
+            let dir_small = call(&mut fds, 1, 0, 0, 1);
+            let dir_huge = call(&mut fds, 1, 0, 0, (1 << 20) + 1);
+            let missing = call(&mut fds, 3, 99, 0, 1);
+            let bad_mode = call(&mut fds, 2, 99, 0, 1);
+            let punch_bare = call(&mut fds, 2, FALLOC_FL_PUNCH_HOLE, 0, 1);
+            let overflow = call(&mut fds, 2, 0, i64::MAX, 1);
+            let too_big = call(&mut fds, 2, 0, 0, (1 << 20) + 1);
+            let size_after_bad = crate::fs::size_of("/fa-dirty");
+            let within = call(&mut fds, 2, 0, 0, 2);
+            let size_within = crate::fs::size_of("/fa-dirty");
+            let dirty_within = match &fds[2] {
+                Some(Fd::File { dirty: Some(d), .. }) => d.len(),
+                _ => 0,
+            };
+            let keep = call(&mut fds, 2, FALLOC_FL_KEEP_SIZE, 0, 4);
+            let size_keep = crate::fs::size_of("/fa-dirty");
+            let keep_past = call(&mut fds, 2, FALLOC_FL_KEEP_SIZE, 6, 4);
+            let size_keep_past = crate::fs::size_of("/fa-dirty");
+            let dirty_keep_past = match &fds[2] {
+                Some(Fd::File { dirty: Some(d), .. }) => d.clone(),
+                _ => alloc::vec![],
+            };
+            let grew = call(&mut fds, 2, 0, 8, 2);
+            let size_grew = crate::fs::size_of("/fa-dirty");
+            let dirty_grew = match &fds[2] {
+                Some(Fd::File { dirty: Some(d), .. }) => d.clone(),
+                _ => alloc::vec![],
+            };
+            let punch = call(
+                &mut fds,
+                2,
+                FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
+                1,
+                2,
+            );
+            let size_punch = crate::fs::size_of("/fa-dirty");
+            let (off, dirty_punch) = match &fds[2] {
+                Some(Fd::File {
+                    offset,
+                    dirty: Some(d),
+                    ..
+                }) => (*offset, d.clone()),
+                _ => (0, alloc::vec![]),
+            };
+            let past = call(
+                &mut fds,
+                2,
+                FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
+                10,
+                4,
+            );
+            let obj = fds[2].take().unwrap();
+            let closed = finish_close(obj, 2, 0);
+            let mut buf = [0u8; 16];
+            let n = crate::fs::read_path(b"/fa-dirty", &mut buf) as usize;
+            let stored = buf[..n].to_vec();
+            drop(fds);
+            let deleted = crate::fs::delete_path(b"/fa-dirty");
+            (
+                ro,
+                dir_small,
+                dir_huge,
+                missing,
+                bad_mode,
+                punch_bare,
+                overflow,
+                too_big,
+                size_after_bad,
+                within,
+                size_within,
+                dirty_within,
+                keep,
+                size_keep,
+                keep_past,
+                size_keep_past,
+                dirty_keep_past,
+                grew,
+                size_grew,
+                dirty_grew,
+                punch,
+                size_punch,
+                dirty_punch,
+                off,
+                past,
+                closed,
+                stored,
+                deleted,
+            )
+        };
+        assert_eq!(ro, EBADF);
+        assert_eq!(dir_small, EISDIR);
+        assert_eq!(dir_huge, EISDIR);
+        assert_eq!(missing, EBADF);
+        assert_eq!(bad_mode, EOPNOTSUPP);
+        assert_eq!(punch_bare, EOPNOTSUPP);
+        assert_eq!(overflow, EFBIG);
+        assert_eq!(too_big, EFBIG);
+        assert_eq!(size_after_bad, 6);
+        assert_eq!(within, 0);
+        assert_eq!(size_within, 6);
+        assert_eq!(dirty_within, 8);
+        assert_eq!(keep, 0);
+        assert_eq!(size_keep, 6);
+        assert_eq!(keep_past, EOPNOTSUPP);
+        assert_eq!(size_keep_past, 6);
+        assert_eq!(dirty_keep_past.as_slice(), b"ABCDEFGH");
+        assert_eq!(grew, 0);
+        assert_eq!(size_grew, 10);
+        assert_eq!(dirty_grew.as_slice(), b"ABCDEFGH\0\0");
+        assert_eq!(punch, 0);
+        assert_eq!(size_punch, 10);
+        assert_eq!(dirty_punch.as_slice(), b"A\0\0DEFGH\0\0");
+        assert_eq!(off, 9);
+        assert_eq!(past, 0);
+        assert_eq!(closed, 0);
+        assert_eq!(stored.as_slice(), b"A\0\0DEFGH\0\0");
+        assert!(deleted);
+        crate::serial_println!("[ok]");
+    }
+
     fn push_test_pipe(read_nb: bool, write_nb: bool) -> usize {
         let mut pipes = PIPES.lock();
         pipes.push(Some(PipeChan {
@@ -5255,6 +5632,54 @@ mod tests {
             write_flock: 0,
         }));
         pipes.len() - 1
+    }
+
+    #[test_case]
+    fn fallocate_rejects_a_pipe_socket_and_epoll() {
+        crate::serial_print!("test fallocate_rejects_a_pipe_socket_and_epoll... ");
+        let mut con = Fds::new(alloc::vec![Some(Fd::console(false))]);
+        let con_rc = fallocate_fds(&mut [&mut con], 0, 0, 0, 0, 1);
+        let con_mode = fallocate_fds(&mut [&mut con], 0, 0, 99, 0, 1);
+        drop(con);
+        let id = push_test_pipe(false, false);
+        let mut ends = Fds::new(alloc::vec![Some(Fd::Pipe { id, writable: true })]);
+        let pipe_rc = fallocate_fds(&mut [&mut ends], 0, 0, 0, 0, (1 << 20) + 1);
+        let pipe_mode = fallocate_fds(&mut [&mut ends], 0, 0, 99, 0, 1);
+        let obj = ends[0].take().unwrap();
+        let closed = finish_close(obj, 0, 0);
+        drop(ends);
+        let uid = crate::net::udp_open(false);
+        let udp_ok = uid.is_ok();
+        let udp_rc = if let Ok(id) = uid {
+            let mut sock = Fds::new(alloc::vec![Some(Fd::Udp { id })]);
+            let rc = fallocate_fds(&mut [&mut sock], 0, 0, 0, 0, 1);
+            let obj = sock[0].take().unwrap();
+            let _ = finish_close(obj, 0, 0);
+            rc
+        } else {
+            0
+        };
+        let eid = epoll_alloc();
+        let ep_ok = eid.is_ok();
+        let ep_rc = if let Ok(id) = eid {
+            let mut ep = Fds::new(alloc::vec![Some(Fd::Epoll { id })]);
+            let rc = fallocate_fds(&mut [&mut ep], 0, 0, 0, 0, 1);
+            let obj = ep[0].take().unwrap();
+            let _ = finish_close(obj, 0, 0);
+            rc
+        } else {
+            0
+        };
+        assert_eq!(con_rc, ENODEV);
+        assert_eq!(con_mode, EOPNOTSUPP);
+        assert_eq!(pipe_rc, ESPIPE);
+        assert_eq!(pipe_mode, EOPNOTSUPP);
+        assert_eq!(closed, 0);
+        assert!(udp_ok);
+        assert_eq!(udp_rc, ENODEV);
+        assert!(ep_ok);
+        assert_eq!(ep_rc, ENODEV);
+        crate::serial_println!("[ok]");
     }
 
     #[test_case]

@@ -320,6 +320,53 @@ impl RamFs {
         Ok(())
     }
 
+    /// Дописать нули до `len`. Короче или той же длины файл не ужимается:
+    /// байты уже лежат в образе, дыр у ramdisk нет.
+    fn fallocate_grow(&mut self, name: &str, len: usize) -> Result<(), FsError> {
+        if name.is_empty() || name.len() >= NAME_LEN {
+            return Err(FsError::Inval);
+        }
+        if name == "/" {
+            return Err(FsError::IsDir);
+        }
+        let slot = self.find_slot(name).ok_or(FsError::NoEnt)?;
+        if self.is_dir_slot(slot) {
+            return Err(FsError::IsDir);
+        }
+        let (_off, size) = self.entry(slot);
+        if len <= size as usize {
+            return Ok(());
+        }
+        self.truncate_file(name, len)
+    }
+
+    /// Занулить байты на месте. Размер и старый хвост не меняются: полная
+    /// перезапись могла бы не влезть и спрятать прежние данные.
+    fn punch_file(&mut self, name: &str, start: u64, end: u64) -> Result<(), FsError> {
+        if name.is_empty() || name.len() >= NAME_LEN {
+            return Err(FsError::Inval);
+        }
+        if name == "/" {
+            return Err(FsError::IsDir);
+        }
+        let slot = self.find_slot(name).ok_or(FsError::NoEnt)?;
+        if self.is_dir_slot(slot) {
+            return Err(FsError::IsDir);
+        }
+        let (off, size) = self.entry(slot);
+        if start >= u64::from(size) || start >= end {
+            return Ok(());
+        }
+        let from = start as usize;
+        let to = (end as usize).min(size as usize);
+        if from >= to {
+            return Ok(());
+        }
+        let base = DATA_OFF + off as usize + from;
+        self.storage[base..base + (to - from)].fill(0);
+        Ok(())
+    }
+
     /// Удалить файл. Каталог не трогает.
     pub fn delete(&mut self, name: &str) -> bool {
         self.unlink(name).is_ok()
@@ -1325,6 +1372,69 @@ pub fn truncate(path: &str, len: u64) -> Result<(), FsError> {
         Err(FsError::FBig)
     } else {
         fs().truncate_file(name, len as usize)
+    };
+    page_inval(name);
+    r
+}
+
+fn falloc_prep(path: &str) -> Result<String, FsError> {
+    let owned = walk(path, true)?;
+    let name = owned.as_str();
+    if synth_children(name).is_some() {
+        return Err(FsError::IsDir);
+    }
+    if synth_body(name).is_some() || synth_mut(name) {
+        return Err(FsError::Inval);
+    }
+    Ok(owned)
+}
+
+/// Занять диапазон и поставить размер `end`, если он больше текущего.
+/// Рост ext2 пишет нули только в новые блоки диапазона: дыра перед `start`
+/// остаётся дырой. Рост ramdisk дописывает нули до `end`. ext4 — `RoFs`.
+pub fn fallocate_grow(path: &str, start: u64, end: u64) -> Result<(), FsError> {
+    let owned = falloc_prep(path)?;
+    let name = owned.as_str();
+    page_inval(name);
+    let r = if ext2_on() {
+        crate::ext2::allocate_span(name, start, end, Some(end))
+    } else if end > TRUNC_CAP {
+        Err(FsError::FBig)
+    } else {
+        fs().fallocate_grow(name, end as usize)
+    };
+    page_inval(name);
+    r
+}
+
+/// Занять дыры внутри уже существующего размера. Размер не меняется.
+/// Диапазон за `i_size` ext2 не резервирует: вызывающий получит отказ раньше.
+pub fn fallocate_keep(path: &str, start: u64, end: u64) -> Result<(), FsError> {
+    let owned = falloc_prep(path)?;
+    let name = owned.as_str();
+    page_inval(name);
+    let r = if ext2_on() {
+        crate::ext2::allocate_span(name, start, end, None)
+    } else if !fs().exists(name) {
+        Err(FsError::NoEnt)
+    } else if fs().is_dir(name) {
+        Err(FsError::IsDir)
+    } else {
+        Ok(())
+    };
+    page_inval(name);
+    r
+}
+
+/// Занулить пересечение диапазона с файлом. Размер не меняется.
+pub fn fallocate_punch(path: &str, start: u64, end: u64) -> Result<(), FsError> {
+    let owned = falloc_prep(path)?;
+    let name = owned.as_str();
+    page_inval(name);
+    let r = if ext2_on() {
+        crate::ext2::punch_span(name, start, end)
+    } else {
+        fs().punch_file(name, start, end)
     };
     page_inval(name);
     r
