@@ -3907,6 +3907,7 @@ mod tests {
                 dirty: Some(alloc::vec![
                     b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9',
                 ]),
+                ofd: crate::linux::fresh_ofd(),
             }),
             Some(crate::linux::Fd::Pipe { id: 0, writable: true }),
             Some(crate::linux::Fd::File {
@@ -3918,6 +3919,7 @@ mod tests {
                 dirty: Some(alloc::vec![
                     b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'J',
                 ]),
+                ofd: crate::linux::fresh_ofd(),
             }),
         ]);
         let cut3 = fs::truncate("/a", 3);
@@ -4318,6 +4320,46 @@ mod tests {
         assert_eq!(ex_plain.as_deref(), Ok("/a"));
         assert_eq!(ro, Err(FsError::RoFs));
         assert_eq!(ro_read, Err(FsError::Inval));
+        assert!(!mounted());
+        serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn flock_sees_two_names_of_one_inode() {
+        serial_print!("test flock_sees_two_names_of_one_inode... ");
+        use crate::fs;
+        use crate::linux::{self, Fds};
+
+        fn held(name: &str) -> Fds {
+            Fds::new(alloc::vec![Some(linux::Fd::File {
+                name: alloc::string::String::from(name),
+                offset: 0,
+                accmode: 0,
+                append: false,
+                nonblock: false,
+                dirty: None,
+                ofd: linux::fresh_ofd(),
+            })])
+        }
+
+        assert_eq!(mount_memory(tiny_ext2(false)), Ok(()));
+        let linked = fs::link("/a", "/fl-h");
+        let mut ta = held("/a");
+        let mut tb = held("/fl-h");
+        let ex = linux::flock_once(&mut [&mut ta, &mut tb], 0, 0, linux::LOCK_EX);
+        let blocked = linux::flock_once(&mut [&mut ta, &mut tb], 1, 0, linux::LOCK_EX);
+        let un = linux::flock_once(&mut [&mut ta], 0, 0, linux::LOCK_UN);
+        let then = linux::flock_once(&mut [&mut tb], 0, 0, linux::LOCK_EX);
+        let mut tc = held("/full");
+        let other = linux::flock_once(&mut [&mut tb, &mut tc], 1, 0, linux::LOCK_EX);
+        unmount_memory();
+
+        assert_eq!(linked, Ok(()));
+        assert_eq!(ex, 0);
+        assert_eq!(blocked, linux::EWOULDBLOCK);
+        assert_eq!(un, 0);
+        assert_eq!(then, 0);
+        assert_eq!(other, 0);
         assert!(!mounted());
         serial_println!("[ok]");
     }

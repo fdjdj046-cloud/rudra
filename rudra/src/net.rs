@@ -51,6 +51,8 @@ struct Sock {
     reuse: bool,
     broadcast: bool,
     q: Vec<Dgram>,
+    /// `flock` этого сокета. Все fd одного id делят описание.
+    flock: u8,
 }
 
 const ARP_SLOTS: usize = 8;
@@ -130,6 +132,7 @@ pub fn udp_open(nonblock: bool) -> Result<usize, i32> {
                     reuse: false,
                     broadcast: false,
                     q: Vec::new(),
+                    flock: 0,
                 });
                 return Ok(i);
             }
@@ -159,6 +162,26 @@ pub fn udp_close(id: usize) {
             tab[id] = None;
         }
     });
+}
+
+pub fn udp_flock(id: usize) -> u8 {
+    with_socks(|tab| {
+        tab.get(id)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.flock)
+            .unwrap_or(0)
+    })
+}
+
+pub fn udp_set_flock(id: usize, mode: u8) -> bool {
+    with_socks(|tab| {
+        if let Some(s) = tab.get_mut(id).and_then(|s| s.as_mut()) {
+            s.flock = mode;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn udp_nonblock(id: usize) -> bool {
@@ -908,6 +931,7 @@ fn handle_tcp(frame: &[u8], ihl: usize) {
                 ssthresh: CWND_MAX,
                 reuse: false,
                 broadcast: false,
+                flock: 0,
             });
             tab[lid].as_mut().unwrap().backlog.push(child);
             // SYN-ACK: seq = наш ISN, ack = их seq + 1.
@@ -1326,6 +1350,8 @@ struct TcpSock {
     reuse: bool,
     /// `SO_BROADCAST`. У TCP не на что влиять, но getsockopt обязан вернуть то, что записали.
     broadcast: bool,
+    /// `flock` этого сокета. Все fd одного id делят описание.
+    flock: u8,
 }
 
 static TCP_TAB: Mutex<[Option<TcpSock>; TCP_N]> = Mutex::new([
@@ -1365,6 +1391,7 @@ fn tcp_fresh(nonblock: bool) -> TcpSock {
         ssthresh: CWND_MAX,
         reuse: false,
         broadcast: false,
+        flock: 0,
     }
 }
 
@@ -1507,6 +1534,26 @@ fn tcp_drop(tab: &mut [Option<TcpSock>; TCP_N], id: usize) {
 
 pub fn tcp_close(id: usize) {
     with_tcp(|tab| tcp_drop(tab, id));
+}
+
+pub fn tcp_flock(id: usize) -> u8 {
+    with_tcp(|tab| {
+        tab.get(id)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.flock)
+            .unwrap_or(0)
+    })
+}
+
+pub fn tcp_set_flock(id: usize, mode: u8) -> bool {
+    with_tcp(|tab| {
+        if let Some(s) = tab.get_mut(id).and_then(|s| s.as_mut()) {
+            s.flock = mode;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn tcp_bind(id: usize, addr: u32, port: u16) -> Result<(), i32> {
@@ -1760,6 +1807,7 @@ pub fn tcp_connect(id: usize, dst_ip: u32, dst_port: u16) -> Result<(), i32> {
             ssthresh: CWND_MAX,
             reuse: false,
             broadcast: false,
+            flock: 0,
         });
         {
             let s = tab[id].as_mut().unwrap();

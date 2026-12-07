@@ -15,7 +15,7 @@
 //! и адресов. Группы, уведомления и маршруты — `EOPNOTSUPP`.
 //! Сигналы 1–31 доставляются на возврате из syscall и с тика в ring 3, если
 //! задан `SA_RESTORER`. Смерть по сигналу — `WIFSIGNALED`. Блокирующий сон,
-//! futex, pipe, poll и recvfrom возвращают `EINTR`. Чтение консоли — нет.
+//! futex, pipe, poll, recvfrom и `flock` возвращают `EINTR`. Чтение консоли — нет.
 //! Задача стартует как root (uid/gid 0). `setuid`/`setgid` меняют id.
 //! `seccomp` strict режет всё, кроме read, write, rt_sigreturn и exit.
 //! Номер 1024 — резолвер ленивого PLT: он идёт до фильтра и пишет только
@@ -33,7 +33,9 @@
 //! `munmap` отдаёт кадр после сброса TLB.
 //! `mprotect` пишет present/user/writable и не ставит NX. `madvise` кадр не отдаёт.
 //! `fsync` и `fdatasync` пишут грязный образ файла и оставляют его в fd.
-//! Канал, сокет, консоль и epoll — `EINVAL`. `flock` — успех без блокировки.
+//! Канал, сокет, консоль и epoll — `EINVAL`. `flock` берёт блокировку
+//! открытого описания: второе открытие того же файла конфликтует, `dup`
+//! и fork делят её, последнее закрытие снимает. Чтение и запись её не смотрят.
 //! `F_SETFL` хранит `O_APPEND` у файла и `O_NONBLOCK` у описания. Чужой бит —
 //! `EINVAL` до поиска fd. `O_APPEND` на канале, сокете, консоли, каталоге и
 //! epoll — `EINVAL`. Канал с `O_NONBLOCK` отдаёт `EAGAIN`, когда читать нечего
@@ -61,7 +63,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use spin::Mutex;
 
 use crate::syscall::FRAME;
@@ -114,12 +116,27 @@ fn copy_from_user(addr: u64, len: usize) -> Option<Vec<u8>> {
 
 // ---- Дескрипторы файлов ----
 
+/// Состояние `flock` одного открытого описания. `dup` и fork клонируют `Arc`.
+pub struct Ofd {
+    mode: AtomicU8,
+}
+
+pub(crate) fn fresh_ofd() -> Arc<Ofd> {
+    Arc::new(Ofd {
+        mode: AtomicU8::new(0),
+    })
+}
+
 /// Дескриптор открытого файла задачи.
 #[derive(Clone)]
 pub enum Fd {
     /// Консоль: fd 0 — клавиатура, fd 1/2 — вывод. Без `O_NONBLOCK` чтение
     /// ждёт байт. С флагом пустая очередь — `EAGAIN`.
-    Console { writable: bool, nonblock: bool },
+    Console {
+        writable: bool,
+        nonblock: bool,
+        ofd: Arc<Ofd>,
+    },
     /// Файл RFS2. Запись буферизуется в `dirty` и сбрасывается при close
     /// (create-or-replace целиком). accmode: 0 = RDONLY, 1 = WRONLY, 2 = RDWR.
     /// `O_NONBLOCK` только сообщается: чтение файла не ждёт.
@@ -130,10 +147,16 @@ pub enum Fd {
         append: bool,
         nonblock: bool,
         dirty: Option<Vec<u8>>,
+        ofd: Arc<Ofd>,
     },
     /// Каталог (синтетический): читается через getdents64.
     /// `O_NONBLOCK` только сообщается: getdents не ждёт.
-    Dir { prefix: String, idx: usize, nonblock: bool },
+    Dir {
+        prefix: String,
+        idx: usize,
+        nonblock: bool,
+        ofd: Arc<Ofd>,
+    },
     /// Канал pipe.
     Pipe { id: usize, writable: bool },
     /// UDP-сокет `AF_INET`. `id` — слот в `net`.
@@ -155,6 +178,7 @@ impl Fd {
         Fd::Console {
             writable,
             nonblock: false,
+            ofd: fresh_ofd(),
         }
     }
 
@@ -299,6 +323,10 @@ struct PipeChan {
     read_nb: bool,
     /// `O_NONBLOCK` конца записи. Общий для dup этого конца.
     write_nb: bool,
+    /// `flock` конца чтения. Общий для всех dup этого конца.
+    read_flock: u8,
+    /// `flock` конца записи. Другой конец — другое описание того же канала.
+    write_flock: u8,
 }
 
 static PIPES: Mutex<Vec<Option<PipeChan>>> = Mutex::new(Vec::new());
@@ -325,6 +353,8 @@ fn new_pipe(cloexec: bool, nonblock: bool) -> (u64, u64) {
             writers: 1,
             read_nb: nonblock,
             write_nb: nonblock,
+            read_flock: 0,
+            write_flock: 0,
         };
         let id = pipes.len();
         pipes.push(Some(chan));
@@ -427,8 +457,14 @@ fn pipe_close_end(id: usize, writable: bool) {
         Some(p) => {
             if writable {
                 p.writers = p.writers.saturating_sub(1);
+                if p.writers == 0 {
+                    p.write_flock = 0;
+                }
             } else {
                 p.readers = p.readers.saturating_sub(1);
+                if p.readers == 0 {
+                    p.read_flock = 0;
+                }
             }
             p.readers == 0 && p.writers == 0
         }
@@ -725,7 +761,7 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         63 => sys_uname(a1),
         169 => sys_reboot(a1, a2, a3),
         72 => sys_fcntl(a1, a2, a3),
-        73 => 0, // flock: блокировки нет
+        73 => sys_flock(a1, a2),
         74 | 75 => sys_fsync(a1),
         76 => sys_truncate(a1, a2),
         77 => sys_ftruncate(a1, a2),
@@ -2023,7 +2059,7 @@ fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
         Bad(u64),
     }
     let kind = with_current_fds(|fds| match fds.get_mut(fd as usize).and_then(|x| x.as_mut()) {
-        Some(Fd::Console { writable: false, nonblock }) => Kind::Console(*nonblock),
+        Some(Fd::Console { writable: false, nonblock, .. }) => Kind::Console(*nonblock),
         Some(Fd::Udp { .. }) => Kind::Udp,
         Some(Fd::Tcp { id }) => Kind::Tcp(*id),
         Some(Fd::Udp6 { .. }) => Kind::Udp6,
@@ -2321,6 +2357,7 @@ fn sys_fsync(fd: u64) -> u64 {
             append: false,
             nonblock: false,
             dirty: Some(data),
+            ofd: fresh_ofd(),
         }),
         FsyncSnap::Clean => 0,
         FsyncSnap::Invalid => EINVAL,
@@ -2511,6 +2548,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> u64 {
                 prefix: canon,
                 idx: 0,
                 nonblock: flags & O_NONBLOCK != 0,
+                ofd: fresh_ofd(),
             });
             return with_current_fds(|fds| alloc_fd(&mut slot, fds, cloexec)).unwrap_or(EMFILE);
         }
@@ -2547,6 +2585,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> u64 {
         append: flags & O_APPEND != 0,
         nonblock: flags & O_NONBLOCK != 0,
         dirty,
+        ofd: fresh_ofd(),
     });
     with_current_fds(|fds| alloc_fd(&mut slot, fds, cloexec)).unwrap_or(EMFILE)
 }
@@ -3093,7 +3132,7 @@ fn fd_status_flags(f: &Fd) -> u64 {
                 0
             }
         }
-        Fd::Console { writable, nonblock } => {
+        Fd::Console { writable, nonblock, .. } => {
             *writable as u64 | if *nonblock { 0x800 } else { 0 }
         }
         Fd::Pipe { id, writable } => {
@@ -3193,6 +3232,268 @@ fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 {
             sys_setfl(fd, arg & O_APPEND != 0, arg & O_NONBLOCK != 0)
         }
         _ => 0,
+    }
+}
+
+/// Linux `LOCK_*` из `flock(2)`.
+pub(crate) const LOCK_SH: u8 = 1;
+pub(crate) const LOCK_EX: u8 = 2;
+pub(crate) const LOCK_NB: u8 = 4;
+pub(crate) const LOCK_UN: u8 = 8;
+
+fn flock_op(cmd: u64) -> Result<u8, u64> {
+    const KNOWN: u64 = (LOCK_SH as u64) | (LOCK_EX as u64) | (LOCK_NB as u64) | (LOCK_UN as u64);
+    if cmd & !KNOWN != 0 {
+        return Err(EINVAL);
+    }
+    let op = (cmd as u8) & !LOCK_NB;
+    if op != LOCK_SH && op != LOCK_EX && op != LOCK_UN {
+        return Err(EINVAL);
+    }
+    Ok(op)
+}
+
+enum Share {
+    Ofd(Arc<Ofd>),
+    Pipe(usize, bool),
+    Udp(usize),
+    Tcp(usize),
+    Udp6(usize),
+    Tcp6(usize),
+    Nl(usize),
+    Epoll(usize),
+}
+
+enum Obj {
+    Name(String),
+    Pipe(usize),
+    Udp(usize),
+    Tcp(usize),
+    Udp6(usize),
+    Tcp6(usize),
+    Nl(usize),
+    Epoll(usize),
+    Console,
+}
+
+fn fd_share(f: &Fd) -> Share {
+    match f {
+        Fd::File { ofd, .. } | Fd::Dir { ofd, .. } | Fd::Console { ofd, .. } => {
+            Share::Ofd(ofd.clone())
+        }
+        Fd::Pipe { id, writable } => Share::Pipe(*id, *writable),
+        Fd::Udp { id } => Share::Udp(*id),
+        Fd::Tcp { id } => Share::Tcp(*id),
+        Fd::Udp6 { id } => Share::Udp6(*id),
+        Fd::Tcp6 { id } => Share::Tcp6(*id),
+        Fd::Nl { id } => Share::Nl(*id),
+        Fd::Epoll { id } => Share::Epoll(*id),
+    }
+}
+
+fn fd_obj(f: &Fd) -> Obj {
+    match f {
+        Fd::File { name, .. } | Fd::Dir { prefix: name, .. } => Obj::Name(name.clone()),
+        Fd::Pipe { id, .. } => Obj::Pipe(*id),
+        Fd::Udp { id } => Obj::Udp(*id),
+        Fd::Tcp { id } => Obj::Tcp(*id),
+        Fd::Udp6 { id } => Obj::Udp6(*id),
+        Fd::Tcp6 { id } => Obj::Tcp6(*id),
+        Fd::Nl { id } => Obj::Nl(*id),
+        Fd::Epoll { id } => Obj::Epoll(*id),
+        Fd::Console { .. } => Obj::Console,
+    }
+}
+
+fn same_share(a: &Share, b: &Share) -> bool {
+    match (a, b) {
+        (Share::Ofd(x), Share::Ofd(y)) => Arc::ptr_eq(x, y),
+        (Share::Pipe(i, w), Share::Pipe(j, v)) => i == j && w == v,
+        (Share::Udp(i), Share::Udp(j))
+        | (Share::Tcp(i), Share::Tcp(j))
+        | (Share::Udp6(i), Share::Udp6(j))
+        | (Share::Tcp6(i), Share::Tcp6(j))
+        | (Share::Nl(i), Share::Nl(j))
+        | (Share::Epoll(i), Share::Epoll(j)) => i == j,
+        _ => false,
+    }
+}
+
+fn same_obj(a: &Obj, b: &Obj) -> bool {
+    match (a, b) {
+        (Obj::Name(x), Obj::Name(y)) => same_file(x, y),
+        (Obj::Pipe(i), Obj::Pipe(j))
+        | (Obj::Udp(i), Obj::Udp(j))
+        | (Obj::Tcp(i), Obj::Tcp(j))
+        | (Obj::Udp6(i), Obj::Udp6(j))
+        | (Obj::Tcp6(i), Obj::Tcp6(j))
+        | (Obj::Nl(i), Obj::Nl(j))
+        | (Obj::Epoll(i), Obj::Epoll(j)) => i == j,
+        (Obj::Console, Obj::Console) => true,
+        _ => false,
+    }
+}
+
+fn pipe_flock(id: usize, writable: bool) -> Option<u8> {
+    let pipes = PIPES.lock();
+    pipes.get(id).and_then(|p| p.as_ref()).map(|p| {
+        if writable {
+            p.write_flock
+        } else {
+            p.read_flock
+        }
+    })
+}
+
+fn pipe_set_flock(id: usize, writable: bool, mode: u8) -> bool {
+    let mut pipes = PIPES.lock();
+    let Some(p) = pipes.get_mut(id).and_then(|p| p.as_mut()) else {
+        return false;
+    };
+    if writable {
+        p.write_flock = mode;
+    } else {
+        p.read_flock = mode;
+    }
+    true
+}
+
+fn epoll_flock(id: usize) -> Option<u8> {
+    with_epolls(|tab| tab.get(id).and_then(|s| s.as_ref()).map(|s| s.flock))
+}
+
+fn epoll_set_flock(id: usize, mode: u8) -> bool {
+    with_epolls(|tab| {
+        if let Some(set) = tab.get_mut(id).and_then(|s| s.as_mut()) {
+            set.flock = mode;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn share_mode(s: &Share) -> Option<u8> {
+    match s {
+        Share::Ofd(o) => Some(o.mode.load(Ordering::Relaxed)),
+        Share::Pipe(id, w) => pipe_flock(*id, *w),
+        Share::Udp(id) => Some(crate::net::udp_flock(*id)),
+        Share::Tcp(id) => Some(crate::net::tcp_flock(*id)),
+        Share::Udp6(id) => Some(crate::net6::udp_flock(*id)),
+        Share::Tcp6(id) => Some(crate::net6::tcp_flock(*id)),
+        Share::Nl(id) => Some(crate::netlink::flock(*id)),
+        Share::Epoll(id) => epoll_flock(*id),
+    }
+}
+
+fn share_set(s: &Share, mode: u8) -> bool {
+    match s {
+        Share::Ofd(o) => {
+            o.mode.store(mode, Ordering::Relaxed);
+            true
+        }
+        Share::Pipe(id, w) => pipe_set_flock(*id, *w, mode),
+        Share::Udp(id) => crate::net::udp_set_flock(*id, mode),
+        Share::Tcp(id) => crate::net::tcp_set_flock(*id, mode),
+        Share::Udp6(id) => crate::net6::udp_set_flock(*id, mode),
+        Share::Tcp6(id) => crate::net6::tcp_set_flock(*id, mode),
+        Share::Nl(id) => crate::netlink::set_flock(*id, mode),
+        Share::Epoll(id) => epoll_set_flock(*id, mode),
+    }
+}
+
+fn denies(held: u8, want: u8) -> bool {
+    match want {
+        LOCK_SH => held == LOCK_EX,
+        LOCK_EX => held == LOCK_SH || held == LOCK_EX,
+        _ => false,
+    }
+}
+
+/// Одна попытка `flock` по уже собранным таблицам. Не ждёт.
+/// `which` — таблица номера `fd`. Чужое описание того же объекта
+/// конфликтует; то же описание (`dup`, fork) — нет.
+pub(crate) fn flock_once(tables: &mut [&mut Fds], which: usize, fd: u64, op: u8) -> u64 {
+    if op != LOCK_SH && op != LOCK_EX && op != LOCK_UN {
+        return EINVAL;
+    }
+    if which >= tables.len() {
+        return EBADF;
+    }
+    let (share, obj) = {
+        let Some(slot) = tables[which].get(fd as usize).and_then(|s| s.as_ref()) else {
+            return EBADF;
+        };
+        (fd_share(slot), fd_obj(slot))
+    };
+    if share_mode(&share).is_none() {
+        return EBADF;
+    }
+    if op != LOCK_UN {
+        for table in tables.iter() {
+            for slot in table.iter().flatten() {
+                let other = fd_share(slot);
+                if same_share(&share, &other) {
+                    continue;
+                }
+                if !same_obj(&obj, &fd_obj(slot)) {
+                    continue;
+                }
+                if denies(share_mode(&other).unwrap_or(0), op) {
+                    return EWOULDBLOCK;
+                }
+            }
+        }
+    }
+    let mode = if op == LOCK_UN { 0 } else { op };
+    if !share_set(&share, mode) {
+        return EBADF;
+    }
+    0
+}
+
+/// Таблицы задач по адресу `Arc`, потом объект (`PIPES`, сокет, ext2 через
+/// `same_file`). Иной порядок с `write` берёт fd и потом хранилище.
+fn flock_current(fd: u64, op: u8) -> u64 {
+    let mine = match task::with_current_task(|t| t.fds.clone()) {
+        Some(t) => t,
+        None => return EPERM,
+    };
+    let mut tables = task::fd_tables();
+    tables.sort_by_key(|t| Arc::as_ptr(t) as usize);
+    tables.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    let Some(which) = tables.iter().position(|t| Arc::ptr_eq(t, &mine)) else {
+        return EPERM;
+    };
+    let mut guards = Vec::new();
+    for t in &tables {
+        guards.push(t.lock());
+    }
+    let mut refs: Vec<&mut Fds> = Vec::new();
+    for g in &mut guards {
+        refs.push(&mut **g);
+    }
+    flock_once(&mut refs, which, fd, op)
+}
+
+fn sys_flock(fd: u64, cmd: u64) -> u64 {
+    let op = match flock_op(cmd) {
+        Ok(op) => op,
+        Err(e) => return e,
+    };
+    let nb = cmd & u64::from(LOCK_NB) != 0;
+    if task::with_current_task(|_| ()).is_none() {
+        return EPERM;
+    }
+    loop {
+        let rc = flock_current(fd, op);
+        if rc != EWOULDBLOCK || nb {
+            return rc;
+        }
+        if crate::signal::pending_interrupts() && !crate::signal::keep_waiting() {
+            return EINTR;
+        }
+        x86_64::instructions::hlt();
     }
 }
 
@@ -3446,6 +3747,8 @@ struct EpollSet {
     last: [u32; EPOLL_MAX_ITEMS],
     /// `O_NONBLOCK` описания. `epoll_wait` его не смотрит.
     nonblock: bool,
+    /// `flock` этого набора. `dup` делит набор, поэтому и блокировку.
+    flock: u8,
 }
 
 static EPOLLS: Mutex<Vec<Option<EpollSet>>> = Mutex::new(Vec::new());
@@ -3473,6 +3776,7 @@ fn epoll_alloc() -> Result<usize, u64> {
             items: [None; EPOLL_MAX_ITEMS],
             last: [0; EPOLL_MAX_ITEMS],
             nonblock: false,
+            flock: 0,
         };
         if let Some(i) = tab.iter().position(|s| s.is_none()) {
             tab[i] = Some(set);
@@ -4240,6 +4544,8 @@ mod tests {
                 writers: 1,
                 read_nb: false,
                 write_nb: false,
+                read_flock: 0,
+                write_flock: 0,
             }));
             pipes.len() - 1
         };
@@ -4288,6 +4594,7 @@ mod tests {
                 prefix: "/".into(),
                 idx: 0,
                 nonblock: false,
+                ofd: fresh_ofd(),
             }),
             0
         );
@@ -4298,6 +4605,7 @@ mod tests {
             append: false,
             nonblock: false,
             dirty: None,
+            ofd: fresh_ofd(),
         };
         assert_eq!(fsync_of(&clean), 0);
 
@@ -4309,6 +4617,7 @@ mod tests {
             append: false,
             nonblock: false,
             dirty: Some(alloc::vec![b'n', b'e', b'w', b'-', b'b', b'y', b't', b'e', b's']),
+            ofd: fresh_ofd(),
         };
         assert_eq!(fsync_of(&dirty), 0);
         match &dirty {
@@ -4336,6 +4645,7 @@ mod tests {
             append: false,
             nonblock: false,
             dirty: None,
+            ofd: fresh_ofd(),
         };
         assert_eq!(ftruncate_target(&rdonly), Err(EINVAL));
         assert_eq!(
@@ -4347,6 +4657,7 @@ mod tests {
                 prefix: "/".into(),
                 idx: 0,
                 nonblock: false,
+                ofd: fresh_ofd(),
             }),
             Err(EINVAL)
         );
@@ -4369,6 +4680,7 @@ mod tests {
             dirty: Some(alloc::vec![
                 b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H',
             ]),
+            ofd: fresh_ofd(),
         })]);
         assert_eq!(commit_truncate("/tr-dirty", 3), 0);
         resize_dirty_in(&mut fds, "/tr-dirty", 3);
@@ -4406,6 +4718,8 @@ mod tests {
             writers: 1,
             read_nb,
             write_nb,
+            read_flock: 0,
+            write_flock: 0,
         }));
         pipes.len() - 1
     }
@@ -4433,6 +4747,7 @@ mod tests {
             append: false,
             nonblock: false,
             dirty: None,
+            ofd: fresh_ofd(),
         };
         assert_eq!(fd_status_flags(&file), 2);
         assert!(matches!(apply_setfl(&mut file, true, true), FlFollow::Done));
@@ -4444,6 +4759,7 @@ mod tests {
             prefix: "/".into(),
             idx: 0,
             nonblock: false,
+            ofd: fresh_ofd(),
         };
         assert!(matches!(apply_setfl(&mut dir, true, true), FlFollow::Reject(e) if e == EINVAL));
         assert_eq!(fd_status_flags(&dir), 0);
@@ -4604,6 +4920,277 @@ mod tests {
         let mid = crate::smp::membarrier_hits();
         assert_eq!(sys_membarrier(1, 0, 0), 0);
         assert_eq!(crate::smp::membarrier_hits().wrapping_sub(mid), n);
+        crate::serial_println!("[ok]");
+    }
+
+    fn file_fd(name: &str) -> Fd {
+        Fd::File {
+            name: name.into(),
+            offset: 0,
+            accmode: 2,
+            append: false,
+            nonblock: false,
+            dirty: None,
+            ofd: fresh_ofd(),
+        }
+    }
+
+    #[test_case]
+    fn flock_locks_the_open_file_description() {
+        crate::serial_print!("test flock_locks_the_open_file_description... ");
+        // Чужой бит — EINVAL до таблицы. Верная операция без задачи — EPERM.
+        assert_eq!(sys_flock(0, 0), EINVAL);
+        assert_eq!(sys_flock(0, u64::from(LOCK_SH | LOCK_EX)), EINVAL);
+        assert_eq!(sys_flock(0, u64::from(LOCK_NB)), EINVAL);
+        assert_eq!(sys_flock(0, 0x10), EINVAL);
+        assert_eq!(sys_flock(3, u64::from(LOCK_SH)), EPERM);
+        assert_eq!(sys_flock(3, u64::from(LOCK_EX | LOCK_NB)), EPERM);
+        assert_eq!(sys_flock(99, u64::from(LOCK_UN)), EPERM);
+
+        let wrote = crate::fs::write_canon("/fl-a", b"abc");
+        let mut first = Fds::new(alloc::vec![Some(file_fd("/fl-a"))]);
+        let mut second = Fds::new(alloc::vec![Some(file_fd("/fl-a"))]);
+        let ex = flock_once(&mut [&mut first], 0, 0, LOCK_EX);
+        let again = flock_once(&mut [&mut first], 0, 0, LOCK_EX);
+        let clash = flock_once(&mut [&mut first, &mut second], 1, 0, LOCK_EX);
+        let dup = first[0].as_ref().unwrap().clone_fd();
+        first.push(Some(dup));
+        let shared = flock_once(&mut [&mut first], 0, 1, LOCK_EX);
+        let released = flock_once(&mut [&mut first], 0, 1, LOCK_UN);
+        let after_un = flock_once(&mut [&mut second], 0, 0, LOCK_EX);
+        let _ = flock_once(&mut [&mut second], 0, 0, LOCK_UN);
+        let mut parent = Fds::new(alloc::vec![Some(file_fd("/fl-a"))]);
+        let parent_ex = flock_once(&mut [&mut parent], 0, 0, LOCK_EX);
+        let mut child = parent.clone_for_fork();
+        let child_ex = flock_once(&mut [&mut parent, &mut child], 1, 0, LOCK_EX);
+        let mut outsider = Fds::new(alloc::vec![Some(file_fd("/fl-a"))]);
+        parent[0].take();
+        let held_by_child = flock_once(&mut [&mut child, &mut outsider], 1, 0, LOCK_EX);
+        child[0].take();
+        let after_both = flock_once(&mut [&mut outsider], 0, 0, LOCK_EX);
+        let _ = flock_once(&mut [&mut outsider], 0, 0, LOCK_UN);
+        let _ = flock_once(&mut [&mut second], 0, 0, LOCK_UN);
+
+        let mut sh_a = Fds::new(alloc::vec![Some(file_fd("/fl-b"))]);
+        let mut sh_b = Fds::new(alloc::vec![Some(file_fd("/fl-b"))]);
+        let sh1 = flock_once(&mut [&mut sh_a], 0, 0, LOCK_SH);
+        let sh2 = flock_once(&mut [&mut sh_a, &mut sh_b], 1, 0, LOCK_SH);
+        let up = flock_once(&mut [&mut sh_a, &mut sh_b], 0, 0, LOCK_EX);
+        let _ = flock_once(&mut [&mut sh_b], 0, 0, LOCK_UN);
+        let kept = flock_once(&mut [&mut sh_a, &mut sh_b], 1, 0, LOCK_EX);
+        let upgraded = flock_once(&mut [&mut sh_a], 0, 0, LOCK_EX);
+        let still = flock_once(&mut [&mut sh_a, &mut sh_b], 1, 0, LOCK_SH);
+        let _ = flock_once(&mut [&mut sh_a], 0, 0, LOCK_UN);
+
+        let mut down = Fds::new(alloc::vec![Some(file_fd("/fl-b"))]);
+        let mut down_b = Fds::new(alloc::vec![Some(file_fd("/fl-b"))]);
+        let d_ex = flock_once(&mut [&mut down], 0, 0, LOCK_EX);
+        let d_sh = flock_once(&mut [&mut down], 0, 0, LOCK_SH);
+        let d_other = flock_once(&mut [&mut down, &mut down_b], 1, 0, LOCK_SH);
+        let _ = flock_once(&mut [&mut down], 0, 0, LOCK_UN);
+        let _ = flock_once(&mut [&mut down_b], 0, 0, LOCK_UN);
+
+        let mut other_file = Fds::new(alloc::vec![Some(file_fd("/fl-c"))]);
+        let separate = flock_once(&mut [&mut first, &mut other_file], 1, 0, LOCK_EX);
+        let _ = flock_once(&mut [&mut other_file], 0, 0, LOCK_UN);
+        let made_dir = crate::fs::mkdir("/fl-dir");
+        let mut dir = Fds::new(alloc::vec![Some(Fd::Dir {
+            prefix: "/fl-dir".into(),
+            idx: 0,
+            nonblock: false,
+            ofd: fresh_ofd(),
+        })]);
+        let mut as_file = Fds::new(alloc::vec![Some(file_fd("/fl-dir"))]);
+        let dir_ex = flock_once(&mut [&mut dir], 0, 0, LOCK_EX);
+        let file_clash = flock_once(&mut [&mut dir, &mut as_file], 1, 0, LOCK_EX);
+        let _ = flock_once(&mut [&mut dir], 0, 0, LOCK_UN);
+
+        let mut con_a = Fds::new(alloc::vec![Some(Fd::console(false))]);
+        let mut con_b = Fds::new(alloc::vec![Some(Fd::console(true))]);
+        let con_ex = flock_once(&mut [&mut con_a], 0, 0, LOCK_EX);
+        let con_clash = flock_once(&mut [&mut con_a, &mut con_b], 1, 0, LOCK_EX);
+        let con_copy = con_a[0].as_ref().unwrap().clone_fd();
+        con_a.push(Some(con_copy));
+        let con_dup = flock_once(&mut [&mut con_a], 0, 1, LOCK_SH);
+        let con_un = flock_once(&mut [&mut con_a], 0, 1, LOCK_UN);
+        let con_free = flock_once(&mut [&mut con_b], 0, 0, LOCK_EX);
+        let missing = flock_once(&mut [&mut con_b], 0, 5, LOCK_EX);
+        let fresh_un = flock_once(&mut [&mut con_b], 0, 0, LOCK_UN);
+        let via = crate::fs::read_canon("/fl-a");
+        let _ = flock_once(&mut [&mut first], 0, 0, LOCK_EX);
+        let via_locked = crate::fs::read_canon("/fl-a");
+        let _ = flock_once(&mut [&mut first], 0, 0, LOCK_UN);
+
+        let id = push_test_pipe(false, false);
+        let mut ends = Fds::new(alloc::vec![
+            Some(Fd::Pipe { id, writable: false }),
+            Some(Fd::Pipe { id, writable: true }),
+        ]);
+        let read_ex = flock_once(&mut [&mut ends], 0, 0, LOCK_EX);
+        let write_nb = flock_once(&mut [&mut ends], 0, 1, LOCK_EX);
+        let read_copy = ends[0].as_ref().unwrap().clone_fd();
+        ends.push(Some(read_copy));
+        let read_dup = flock_once(&mut [&mut ends], 0, 2, LOCK_EX);
+        let read_un = flock_once(&mut [&mut ends], 0, 2, LOCK_UN);
+        let write_ok = flock_once(&mut [&mut ends], 0, 1, LOCK_EX);
+        let id2 = push_test_pipe(false, false);
+        let mut ends2 = Fds::new(alloc::vec![Some(Fd::Pipe {
+            id: id2,
+            writable: false,
+        })]);
+        let other_pipe = flock_once(&mut [&mut ends, &mut ends2], 1, 0, LOCK_EX);
+        let closed_dup = finish_close(ends[2].take().unwrap(), 2);
+        let closed_rd = finish_close(ends[0].take().unwrap(), 0);
+        let closed_wr = finish_close(ends[1].take().unwrap(), 1);
+        let closed_2 = finish_close(ends2[0].take().unwrap(), 0);
+
+        let uid = crate::net::udp_open(false);
+        let mut usock = Fds::new(alloc::vec![Some(Fd::Udp {
+            id: uid.unwrap_or(0),
+        })]);
+        let u_ex = if uid.is_ok() {
+            flock_once(&mut [&mut usock], 0, 0, LOCK_EX)
+        } else {
+            EINVAL
+        };
+        let u_mode = uid.map(crate::net::udp_flock).unwrap_or(0);
+        if uid.is_ok() {
+            let udp_copy = usock[0].as_ref().unwrap().clone_fd();
+            usock.push(Some(udp_copy));
+        }
+        let u_sh = if uid.is_ok() {
+            flock_once(&mut [&mut usock], 0, 1, LOCK_SH)
+        } else {
+            EINVAL
+        };
+        let u_mode2 = uid.map(crate::net::udp_flock).unwrap_or(0);
+        let uid2 = crate::net::udp_open(false);
+        let mut usock2 = Fds::new(alloc::vec![Some(Fd::Udp {
+            id: uid2.unwrap_or(0),
+        })]);
+        let u_other = if uid.is_ok() && uid2.is_ok() {
+            flock_once(&mut [&mut usock, &mut usock2], 1, 0, LOCK_EX)
+        } else {
+            EINVAL
+        };
+        let u_close = if uid.is_ok() {
+            let dup_rc = finish_close(usock[1].take().unwrap(), 1);
+            let own_rc = finish_close(usock[0].take().unwrap(), 0);
+            dup_rc | own_rc
+        } else {
+            1
+        };
+        let uid3 = crate::net::udp_open(false);
+        let recycled = uid3.map(crate::net::udp_flock).unwrap_or(1);
+        if uid2.is_ok() {
+            let _ = finish_close(usock2[0].take().unwrap(), 0);
+        }
+        if let Ok(id) = uid3 {
+            crate::net::udp_close(id);
+        }
+
+        let eid = epoll_alloc();
+        let mut ep = Fds::new(alloc::vec![Some(Fd::Epoll {
+            id: eid.unwrap_or(0),
+        })]);
+        let e_ex = if eid.is_ok() {
+            flock_once(&mut [&mut ep], 0, 0, LOCK_EX)
+        } else {
+            EINVAL
+        };
+        let e_mode = eid.ok().and_then(epoll_flock).unwrap_or(0);
+        if eid.is_ok() {
+            let ep_copy = ep[0].as_ref().unwrap().clone_fd();
+            ep.push(Some(ep_copy));
+        }
+        let e_un = if eid.is_ok() {
+            flock_once(&mut [&mut ep], 0, 1, LOCK_UN)
+        } else {
+            EINVAL
+        };
+        let e_mode2 = eid.ok().and_then(epoll_flock).unwrap_or(1);
+        let eid2 = epoll_alloc();
+        let mut ep2 = Fds::new(alloc::vec![Some(Fd::Epoll {
+            id: eid2.unwrap_or(0),
+        })]);
+        let e_other = if eid.is_ok() && eid2.is_ok() {
+            flock_once(&mut [&mut ep, &mut ep2], 1, 0, LOCK_EX)
+        } else {
+            EINVAL
+        };
+        if eid.is_ok() {
+            let _ = finish_close(ep[1].take().unwrap(), 1);
+            let _ = finish_close(ep[0].take().unwrap(), 0);
+        }
+        if eid2.is_ok() {
+            let _ = finish_close(ep2[0].take().unwrap(), 0);
+        }
+
+        let _ = crate::fs::unlink("/fl-a");
+        let _ = crate::fs::unlink("/fl-b");
+        let _ = crate::fs::unlink("/fl-c");
+        let _ = crate::fs::rmdir("/fl-dir");
+
+        assert_eq!(wrote, Ok(3));
+        assert_eq!(ex, 0);
+        assert_eq!(again, 0);
+        assert_eq!(clash, EWOULDBLOCK);
+        assert_eq!(shared, 0);
+        assert_eq!(released, 0);
+        assert_eq!(after_un, 0);
+        assert_eq!(parent_ex, 0);
+        assert_eq!(child_ex, 0);
+        assert_eq!(held_by_child, EWOULDBLOCK);
+        assert_eq!(after_both, 0);
+        assert_eq!(sh1, 0);
+        assert_eq!(sh2, 0);
+        assert_eq!(up, EWOULDBLOCK);
+        assert_eq!(kept, EWOULDBLOCK);
+        assert_eq!(upgraded, 0);
+        assert_eq!(still, EWOULDBLOCK);
+        assert_eq!(d_ex, 0);
+        assert_eq!(d_sh, 0);
+        assert_eq!(d_other, 0);
+        assert_eq!(separate, 0);
+        assert!(made_dir.is_ok());
+        assert_eq!(dir_ex, 0);
+        assert_eq!(file_clash, EWOULDBLOCK);
+        assert_eq!(con_ex, 0);
+        assert_eq!(con_clash, EWOULDBLOCK);
+        assert_eq!(con_dup, 0);
+        assert_eq!(con_un, 0);
+        assert_eq!(con_free, 0);
+        assert_eq!(missing, EBADF);
+        assert_eq!(fresh_un, 0);
+        assert_eq!(via.as_deref(), Some(&b"abc"[..]));
+        assert_eq!(via_locked.as_deref(), Some(&b"abc"[..]));
+        assert_eq!(read_ex, 0);
+        assert_eq!(write_nb, EWOULDBLOCK);
+        assert_eq!(read_dup, 0);
+        assert_eq!(read_un, 0);
+        assert_eq!(write_ok, 0);
+        assert_eq!(other_pipe, 0);
+        assert_eq!(closed_dup, 0);
+        assert_eq!(closed_rd, 0);
+        assert_eq!(closed_wr, 0);
+        assert_eq!(closed_2, 0);
+        assert!(uid.is_ok());
+        assert_eq!(u_ex, 0);
+        assert_eq!(u_mode, LOCK_EX);
+        assert_eq!(u_sh, 0);
+        assert_eq!(u_mode2, LOCK_SH);
+        assert!(uid2.is_ok());
+        assert_eq!(u_other, 0);
+        assert_eq!(u_close, 0);
+        assert!(uid3.is_ok());
+        assert_eq!(recycled, 0);
+        assert!(eid.is_ok());
+        assert_eq!(e_ex, 0);
+        assert_eq!(e_mode, LOCK_EX);
+        assert_eq!(e_un, 0);
+        assert_eq!(e_mode2, 0);
+        assert!(eid2.is_ok());
+        assert_eq!(e_other, 0);
         crate::serial_println!("[ok]");
     }
 }

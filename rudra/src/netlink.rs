@@ -105,6 +105,8 @@ struct Sock {
     nonblock: bool,
     peer: Option<u32>,
     q: Vec<Vec<u8>>,
+    /// `flock` этого сокета. Все fd одного id делят описание.
+    flock: u8,
 }
 
 static TAB: Mutex<[Option<Sock>; SOCKS]> = Mutex::new([
@@ -131,6 +133,7 @@ pub fn open(kind: u8, proto: u32, nonblock: bool) -> Result<usize, i32> {
                     nonblock,
                     peer: None,
                     q: Vec::new(),
+                    flock: 0,
                 });
                 return Ok(i);
             }
@@ -160,6 +163,21 @@ pub fn close(id: usize) {
             tab[id] = None;
         }
     });
+}
+
+pub fn flock(id: usize) -> u8 {
+    with_tab(|tab| tab.get(id).and_then(|s| s.as_ref()).map(|s| s.flock).unwrap_or(0))
+}
+
+pub fn set_flock(id: usize, mode: u8) -> bool {
+    with_tab(|tab| {
+        if let Some(s) = tab.get_mut(id).and_then(|s| s.as_mut()) {
+            s.flock = mode;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn nonblock(id: usize) -> bool {

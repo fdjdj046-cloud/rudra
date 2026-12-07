@@ -696,6 +696,8 @@ struct UdpSock {
     reuse: bool,
     broadcast: bool,
     q: Vec<Dgram>,
+    /// `flock` этого сокета. Все fd одного id делят описание.
+    flock: u8,
 }
 
 static UDP_TAB: Mutex<[Option<UdpSock>; SOCKS]> = Mutex::new([
@@ -747,6 +749,7 @@ pub fn udp_open(nonblock: bool) -> Result<usize, i32> {
                     reuse: false,
                     broadcast: false,
                     q: Vec::new(),
+                    flock: 0,
                 });
                 return Ok(i);
             }
@@ -776,6 +779,26 @@ pub fn udp_close(id: usize) {
             tab[id] = None;
         }
     });
+}
+
+pub fn udp_flock(id: usize) -> u8 {
+    with_udp(|tab| {
+        tab.get(id)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.flock)
+            .unwrap_or(0)
+    })
+}
+
+pub fn udp_set_flock(id: usize, mode: u8) -> bool {
+    with_udp(|tab| {
+        if let Some(s) = tab.get_mut(id).and_then(|s| s.as_mut()) {
+            s.flock = mode;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn udp_nonblock(id: usize) -> bool {
@@ -1039,6 +1062,8 @@ struct TcpSock {
     ssthresh: u32,
     reuse: bool,
     broadcast: bool,
+    /// `flock` этого сокета. Все fd одного id делят описание.
+    flock: u8,
 }
 
 static TCP_TAB: Mutex<[Option<TcpSock>; TCP_N]> = Mutex::new([
@@ -1078,6 +1103,7 @@ fn tcp_fresh(nonblock: bool) -> TcpSock {
         ssthresh: CWND_MAX,
         reuse: false,
         broadcast: false,
+        flock: 0,
     }
 }
 
@@ -1146,6 +1172,26 @@ pub fn tcp_close(id: usize) {
             &[],
         );
     }
+}
+
+pub fn tcp_flock(id: usize) -> u8 {
+    with_tcp(|tab| {
+        tab.get(id)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.flock)
+            .unwrap_or(0)
+    })
+}
+
+pub fn tcp_set_flock(id: usize, mode: u8) -> bool {
+    with_tcp(|tab| {
+        if let Some(s) = tab.get_mut(id).and_then(|s| s.as_mut()) {
+            s.flock = mode;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn tcp_drop(tab: &mut [Option<TcpSock>; TCP_N], id: usize, fins: &mut Vec<WireOut>) {
