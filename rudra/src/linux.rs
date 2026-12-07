@@ -66,6 +66,10 @@
 //! `O_APPEND` у приёмника — `EBADF`. Ненулевой флаг — `EINVAL` после обоих fd.
 //! Длина 0 не успех заранее. Наложение одного файла — `EINVAL`.
 //! За концом файла — 0 и смещения стоят. Позиция приёмника на 1 МиБ — `EFBIG`.
+//! `O_SYNC` и `O_DSYNC` у обычного файла пишут грязный образ до возврата из
+//! записи, как `fsync`, и оставляют его в fd. Ошибка сброса заменяет длину.
+//! Длина 0, `EFBIG` и чтение образ не сбрасывают. `F_SETFL` эти биты не
+//! принимает. `O_DIRECT` по-прежнему не обещан.
 //! `F_SETFL` хранит `O_APPEND` у файла и `O_NONBLOCK` у описания. Чужой бит —
 //! `EINVAL` до поиска fd. `O_APPEND` на канале, сокете, консоли, каталоге и
 //! epoll — `EINVAL`. Канал с `O_NONBLOCK` отдаёт `EAGAIN`, когда читать нечего
@@ -187,13 +191,16 @@ pub enum Fd {
         ofd: Arc<Ofd>,
     },
     /// Файл RFS2. Запись буферизуется в `dirty` и сбрасывается при close
-    /// (create-or-replace целиком). accmode: 0 = RDONLY, 1 = WRONLY, 2 = RDWR.
+    /// (create-or-replace целиком). Ненулевой `sync` пишет тот же образ ещё
+    /// до возврата из записи. accmode: 0 = RDONLY, 1 = WRONLY, 2 = RDWR.
     /// `O_NONBLOCK` только сообщается: чтение файла не ждёт.
     File {
         name: String,
         offset: u64,
         accmode: u8,
         append: bool,
+        /// Биты `O_DSYNC` и `__O_SYNC`. Ноль — сброс только при close.
+        sync: u64,
         nonblock: bool,
         dirty: Option<Vec<u8>>,
         ofd: Arc<Ofd>,
@@ -2306,47 +2313,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
             Ok(n) => n as u64,
             Err(e) => neg_err(e),
         },
-        Ok(Kind::File) => {
-            // Запись в буфер dirty (сброс при close) — под локом fd.
-            // Пустой dirty у уже существующего файла — это ещё не новый образ:
-            // сначала читаем старые байты, иначе close затирает хвост.
-            with_fd(fd, |f| match f {
-                Fd::File {
-                    name,
-                    offset,
-                    accmode,
-                    append,
-                    dirty,
-                    ..
-                } if *accmode != 0 => {
-                    if let Err(e) = seed_dirty(name, dirty) {
-                        return e;
-                    }
-                    let data = dirty.as_mut().unwrap();
-                    if *append {
-                        let end = data.len().saturating_add(bytes.len());
-                        if end > DIRTY_CAP {
-                            return EFBIG;
-                        }
-                        data.extend_from_slice(&bytes);
-                    } else {
-                        let pos = *offset as usize;
-                        let end = pos.saturating_add(bytes.len());
-                        if end > DIRTY_CAP {
-                            return EFBIG;
-                        }
-                        if data.len() < end {
-                            data.resize(end, 0);
-                        }
-                        data[pos..end].copy_from_slice(&bytes);
-                        *offset += bytes.len() as u64;
-                    }
-                    bytes.len() as u64
-                }
-                _ => EBADF,
-            })
-            .unwrap_or(EBADF)
-        }
+        Ok(Kind::File) => with_fd(fd, |f| write_file_bytes(f, &bytes)).unwrap_or(EBADF),
         _ => EBADF,
     }
 }
@@ -2644,6 +2611,7 @@ fn sys_fsync(fd: u64) -> u64 {
             offset: 0,
             accmode: 1,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: Some(data),
             ofd: fresh_ofd(),
@@ -2788,6 +2756,8 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> u64 {
     const O_DIRECTORY: u64 = 0x10000;
     const O_NOFOLLOW: u64 = 0x20000;
     const O_CLOEXEC: u64 = 0x80000;
+    /// x86_64: `__O_SYNC` | `O_DSYNC`. Любой из битов включает сброс.
+    const O_SYNC: u64 = 0x101000;
 
     let Some(path) = task::copy_user_cstr(path_ptr, 256) else { return EFAULT };
 
@@ -2877,6 +2847,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> u64 {
         offset: 0,
         accmode: accmode as u8,
         append: flags & O_APPEND != 0,
+        sync: flags & O_SYNC,
         nonblock: flags & O_NONBLOCK != 0,
         dirty,
         ofd: fresh_ofd(),
@@ -3136,7 +3107,96 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, pos: u64) -> u64 {
     if end > DIRTY_CAP {
         return EFBIG;
     }
-    let r = with_fd(fd, |f| match f {
+    let r = with_fd(fd, |f| pwrite_file_bytes(f, &bytes, pos));
+    match r {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// Образ файла для отложенной записи. Больше 1 МиБ не держим: иначе close
+/// не сотрёт хвост молча, а вернёт ошибку ещё до изменения.
+const DIRTY_CAP: usize = 1024 * 1024;
+
+/// `O_SYNC` / `O_DSYNC`: после успешной записи байтов пишем весь грязный
+/// образ и оставляем его в fd. Таблица fd уже взята, поэтому это не
+/// `sys_fsync`: тот взял бы её снова.
+fn flush_if_sync(slot: &Fd) -> Result<(), u64> {
+    match slot {
+        Fd::File {
+            sync,
+            name,
+            dirty: Some(data),
+            ..
+        } if *sync != 0 => match crate::fs::write_canon(name, data) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(fs_err(e)),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Запись байтов в обычный файл. Пустой срез — 0, без чтения и без сброса.
+/// `EFBIG` и отказ чтения образ не меняют. После успешной правки `sync`
+/// пишет образ; ошибка сброса заменяет длину, смещение уже сдвинуто.
+fn write_file_bytes(slot: &mut Fd, bytes: &[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let n = match slot {
+        Fd::File {
+            name,
+            offset,
+            accmode,
+            append,
+            dirty,
+            ..
+        } if *accmode != 0 => {
+            if let Err(e) = seed_dirty(name, dirty) {
+                return e;
+            }
+            let data = dirty.as_mut().unwrap();
+            if *append {
+                let end = data.len().saturating_add(bytes.len());
+                if end > DIRTY_CAP {
+                    return EFBIG;
+                }
+                data.extend_from_slice(bytes);
+            } else {
+                let pos = *offset as usize;
+                let end = pos.saturating_add(bytes.len());
+                if end > DIRTY_CAP {
+                    return EFBIG;
+                }
+                if data.len() < end {
+                    data.resize(end, 0);
+                }
+                data[pos..end].copy_from_slice(bytes);
+                *offset += bytes.len() as u64;
+            }
+            bytes.len() as u64
+        }
+        _ => return EBADF,
+    };
+    match flush_if_sync(slot) {
+        Ok(()) => n,
+        Err(e) => e,
+    }
+}
+
+/// `pwrite`: позиция аргумента, смещение fd не двигается. Пустой срез — 0.
+/// Канал и прочее — `ESPIPE`. Сброс `sync` тот же, что у `write`.
+fn pwrite_file_bytes(slot: &mut Fd, bytes: &[u8], pos: u64) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let Some(end) = (pos as usize).checked_add(bytes.len()) else {
+        return EINVAL;
+    };
+    if end > DIRTY_CAP {
+        return EFBIG;
+    }
+    let n = match slot {
         Fd::File {
             name, accmode, dirty, ..
         } if *accmode != 0 => {
@@ -3147,20 +3207,16 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, pos: u64) -> u64 {
             if data.len() < end {
                 data.resize(end, 0);
             }
-            data[pos as usize..end].copy_from_slice(&bytes);
+            data[pos as usize..end].copy_from_slice(bytes);
             bytes.len() as u64
         }
-        _ => ESPIPE,
-    });
-    match r {
-        Ok(v) => v,
+        _ => return ESPIPE,
+    };
+    match flush_if_sync(slot) {
+        Ok(()) => n,
         Err(e) => e,
     }
 }
-
-/// Образ файла для отложенной записи. Больше 1 МиБ не держим: иначе close
-/// не сотрёт хвост молча, а вернёт ошибку ещё до изменения.
-const DIRTY_CAP: usize = 1024 * 1024;
 
 fn seed_dirty(name: &str, dirty: &mut Option<Vec<u8>>) -> Result<(), u64> {
     if dirty.is_some() {
@@ -3304,6 +3360,8 @@ fn read_send_slice(tables: &[&mut Fds], which: usize, fd: u64, pos: u64, count: 
 
 /// Запись в грязный образ, как `write`, но без `O_APPEND`: его `sendfile`
 /// отвергает раньше. Позиция за 1 МиБ — `EFBIG`, файл не меняется.
+/// Ненулевой `sync` затем пишет образ; ошибка сброса — `Err`, смещение уже
+/// сдвинуто.
 fn write_send_file(slot: &mut Fd, bytes: &[u8]) -> Result<usize, u64> {
     let (name, pos) = match slot {
         Fd::File {
@@ -3317,23 +3375,27 @@ fn write_send_file(slot: &mut Fd, bytes: &[u8]) -> Result<usize, u64> {
     if pos >= DIRTY_CAP {
         return Err(EFBIG);
     }
-    let Fd::File { dirty, offset, .. } = slot else {
-        return Err(EBADF);
+    let n = {
+        let Fd::File { dirty, offset, .. } = slot else {
+            return Err(EBADF);
+        };
+        if let Err(e) = seed_dirty(&name, dirty) {
+            return Err(e);
+        }
+        let data = dirty.as_mut().unwrap();
+        let n = bytes.len().min(DIRTY_CAP - pos);
+        if n == 0 {
+            return Err(EFBIG);
+        }
+        let end = pos + n;
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data[pos..end].copy_from_slice(&bytes[..n]);
+        *offset += n as u64;
+        n
     };
-    if let Err(e) = seed_dirty(&name, dirty) {
-        return Err(e);
-    }
-    let data = dirty.as_mut().unwrap();
-    let n = bytes.len().min(DIRTY_CAP - pos);
-    if n == 0 {
-        return Err(EFBIG);
-    }
-    let end = pos + n;
-    if data.len() < end {
-        data.resize(end, 0);
-    }
-    data[pos..end].copy_from_slice(&bytes[..n]);
-    *offset += n as u64;
+    flush_if_sync(slot)?;
     Ok(n)
 }
 
@@ -3761,6 +3823,7 @@ fn pipe_pull(id: usize, max_n: usize, force_nb: bool) -> Result<Vec<u8>, u64> {
 
 /// Запись в файл по явной позиции. `move_off` сдвигает смещение fd, только
 /// если оно всё ещё равно `at`. Позиция за 1 МиБ — `EFBIG`, образ не заполняется.
+/// Ненулевой `sync` затем пишет образ. Ошибка сброса не откатывает байты.
 fn write_file_at(slot: &mut Fd, at: u64, bytes: &[u8], move_off: bool) -> Result<usize, u64> {
     let name = match slot {
         Fd::File { name, accmode, .. } if *accmode != 0 => name.clone(),
@@ -3769,26 +3832,30 @@ fn write_file_at(slot: &mut Fd, at: u64, bytes: &[u8], move_off: bool) -> Result
     if at >= DIRTY_CAP as u64 {
         return Err(EFBIG);
     }
-    let Fd::File { dirty, offset, .. } = slot else {
-        return Err(EBADF);
+    let n = {
+        let Fd::File { dirty, offset, .. } = slot else {
+            return Err(EBADF);
+        };
+        if let Err(e) = seed_dirty(&name, dirty) {
+            return Err(e);
+        }
+        let data = dirty.as_mut().unwrap();
+        let pos = at as usize;
+        let n = bytes.len().min(DIRTY_CAP - pos);
+        if n == 0 {
+            return Err(EFBIG);
+        }
+        let end = pos + n;
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data[pos..end].copy_from_slice(&bytes[..n]);
+        if move_off && *offset == at {
+            *offset += n as u64;
+        }
+        n
     };
-    if let Err(e) = seed_dirty(&name, dirty) {
-        return Err(e);
-    }
-    let data = dirty.as_mut().unwrap();
-    let pos = at as usize;
-    let n = bytes.len().min(DIRTY_CAP - pos);
-    if n == 0 {
-        return Err(EFBIG);
-    }
-    let end = pos + n;
-    if data.len() < end {
-        data.resize(end, 0);
-    }
-    data[pos..end].copy_from_slice(&bytes[..n]);
-    if move_off && *offset == at {
-        *offset += n as u64;
-    }
+    flush_if_sync(slot)?;
     Ok(n)
 }
 
@@ -4739,11 +4806,13 @@ fn fd_status_flags(f: &Fd) -> u64 {
             accmode,
             append,
             nonblock,
+            sync,
             ..
         } => {
             (*accmode as u64)
                 | if *append { 0x400 } else { 0 }
                 | if *nonblock { 0x800 } else { 0 }
+                | *sync
         }
         Fd::Dir { nonblock, .. } => {
             if *nonblock {
@@ -6694,6 +6763,7 @@ mod tests {
             offset: 0,
             accmode: 0,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: None,
             ofd: fresh_ofd(),
@@ -6706,6 +6776,7 @@ mod tests {
             offset: 3,
             accmode: 1,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: Some(alloc::vec![b'n', b'e', b'w', b'-', b'b', b'y', b't', b'e', b's']),
             ofd: fresh_ofd(),
@@ -6734,6 +6805,7 @@ mod tests {
             offset: 0,
             accmode: 0,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: None,
             ofd: fresh_ofd(),
@@ -6767,6 +6839,7 @@ mod tests {
             offset: 9,
             accmode: 1,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: Some(alloc::vec![
                 b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H',
@@ -6844,6 +6917,7 @@ mod tests {
                     offset: 0,
                     accmode: 0,
                     append: false,
+                    sync: 0,
                     nonblock: false,
                     dirty: None,
                     ofd: fresh_ofd(),
@@ -6859,6 +6933,7 @@ mod tests {
                     offset: 9,
                     accmode: 1,
                     append: true,
+                    sync: 0,
                     nonblock: false,
                     dirty: Some(alloc::vec![
                         b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H',
@@ -7059,6 +7134,7 @@ mod tests {
         crate::serial_print!("test fsetfl_stores_nonblock_and_a_pipe_returns_eagain... ");
         // Чужой бит — EINVAL до поиска fd. Раннер — не задача.
         assert_eq!(sys_fcntl(0, 4, 0x4000), EINVAL);
+        assert_eq!(sys_fcntl(0, 4, 0x101000), EINVAL);
         assert_eq!(sys_fcntl(7, 4, 0x800 | 0x4000), EINVAL);
         assert_eq!(sys_pipe(1, 0x800 | 1), EINVAL);
         assert_eq!(sys_pipe(1, 0x1000), EINVAL);
@@ -7075,6 +7151,7 @@ mod tests {
             offset: 0,
             accmode: 2,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: None,
             ofd: fresh_ofd(),
@@ -7253,12 +7330,174 @@ mod tests {
         crate::serial_println!("[ok]");
     }
 
+    #[test_case]
+    fn osync_write_hits_the_store_before_close() {
+        crate::serial_print!("test osync_write_hits_the_store_before_close... ");
+        // Плохой указатель — `EFAULT` до задачи. `F_SETFL` бит `O_SYNC` не принимает.
+        let no_task_w = sys_write(1, 1, 1);
+        let no_task_p = sys_pwrite(1, 1, 1, 0);
+        let setfl = sys_fcntl(0, 4, 0x101000);
+
+        fn plant(name: &str, body: &[u8]) -> bool {
+            crate::fs::write_canon(name, body).is_ok()
+        }
+        let seeded = plant("/osync-plain", b"OLD")
+            && plant("/osync-full", b"OLD")
+            && plant("/osync-ds", b"OLD")
+            && plant("/osync-hole", b"AB")
+            && plant("/osync-big", b"OLD")
+            && plant("/osync-app", b"OLD")
+            && plant("/osync-send", b"OLD")
+            && plant("/osync-at", b"OLD")
+            && plant("/osync-ro", b"OLD")
+            && plant("/osync-empty", b"OLD");
+
+        fn snap(fd: &Fd) -> (u64, u64, Vec<u8>) {
+            match fd {
+                Fd::File { offset, dirty, .. } => {
+                    (*offset, fd_status_flags(fd), dirty.clone().unwrap_or_default())
+                }
+                _ => (u64::MAX, fd_status_flags(fd), Vec::new()),
+            }
+        }
+
+        // Без бита close не пишем: образ отбрасывается вместе с fd.
+        let mut plain = file_at("/osync-plain", 2, 0);
+        let plain_n = write_file_bytes(&mut plain, b"NEW");
+        drop(plain);
+        let plain_store = crate::fs::read_canon("/osync-plain");
+
+        let mut full = file_sync("/osync-full", 2, 0, false, 0x101000);
+        let full_n = write_file_bytes(&mut full, b"NEW");
+        let (full_off, full_flags, full_dirty) = snap(&full);
+        let full_store = crate::fs::read_canon("/osync-full");
+        let set_ok = matches!(apply_setfl(&mut full, true, true), FlFollow::Done);
+        let full_after = fd_status_flags(&full);
+        drop(full);
+
+        let mut ds = file_sync("/osync-ds", 2, 0, false, 0x1000);
+        let ds_n = write_file_bytes(&mut ds, b"NEW");
+        let (ds_off, ds_flags, _) = snap(&ds);
+        let ds_store = crate::fs::read_canon("/osync-ds");
+        drop(ds);
+
+        let mut hole = file_sync("/osync-hole", 2, 5, false, 0x101000);
+        let hole_n = pwrite_file_bytes(&mut hole, b"ZZ", 4);
+        let (hole_off, _, hole_dirty) = snap(&hole);
+        let hole_store = crate::fs::read_canon("/osync-hole");
+        drop(hole);
+
+        let mut big = file_sync("/osync-big", 2, DIRTY_CAP as u64, false, 0x101000);
+        let big_rc = write_file_bytes(&mut big, b"Z");
+        let (big_off, _, _) = snap(&big);
+        let big_store = crate::fs::read_canon("/osync-big");
+        drop(big);
+
+        let mut app = file_sync("/osync-app", 2, 0, true, 0x101000);
+        let app_n = write_file_bytes(&mut app, b"NEW");
+        let (app_off, _, app_dirty) = snap(&app);
+        let app_store = crate::fs::read_canon("/osync-app");
+        drop(app);
+
+        let mut send = file_sync("/osync-send", 2, 0, false, 0x101000);
+        let send_rc = write_send_file(&mut send, b"NEW");
+        let (send_off, _, _) = snap(&send);
+        let send_store = crate::fs::read_canon("/osync-send");
+        drop(send);
+
+        let mut at = file_sync("/osync-at", 2, 0, false, 0x101000);
+        let at_rc = write_file_at(&mut at, 1, b"XY", false);
+        let (at_off, _, at_dirty) = snap(&at);
+        let at_store = crate::fs::read_canon("/osync-at");
+        drop(at);
+
+        let mut ro = file_sync("/osync-ro", 0, 0, false, 0x101000);
+        let ro_rc = write_file_bytes(&mut ro, b"NEW");
+        let ro_store = crate::fs::read_canon("/osync-ro");
+        drop(ro);
+
+        let mut empty = file_sync("/osync-empty", 2, 0, false, 0x101000);
+        let empty_n = write_file_bytes(&mut empty, b"");
+        let empty_clean = matches!(empty, Fd::File { dirty: None, .. });
+        let empty_store = crate::fs::read_canon("/osync-empty");
+        drop(empty);
+
+        let mut pipe = Fd::Pipe { id: 0, writable: true };
+        let pipe_rc = write_file_bytes(&mut pipe, b"X");
+        let pipe_pw = pwrite_file_bytes(&mut pipe, b"X", 0);
+        drop(pipe);
+
+        let names = [
+            "/osync-plain",
+            "/osync-full",
+            "/osync-ds",
+            "/osync-hole",
+            "/osync-big",
+            "/osync-app",
+            "/osync-send",
+            "/osync-at",
+            "/osync-ro",
+            "/osync-empty",
+        ];
+        let mut gone = true;
+        for name in names {
+            gone &= crate::fs::delete_canon(name);
+        }
+
+        assert!(seeded);
+        assert_eq!(no_task_w, EFAULT);
+        assert_eq!(no_task_p, EFAULT);
+        assert_eq!(setfl, EINVAL);
+        assert_eq!(plain_n, 3);
+        assert_eq!(plain_store.as_deref(), Some(&b"OLD"[..]));
+        assert_eq!(full_n, 3);
+        assert_eq!(full_off, 3);
+        assert_eq!(full_flags, 2 | 0x101000);
+        assert_eq!(full_dirty.as_slice(), b"NEW");
+        assert_eq!(full_store.as_deref(), Some(&b"NEW"[..]));
+        assert!(set_ok);
+        assert_eq!(full_after, 2 | 0x400 | 0x800 | 0x101000);
+        assert_eq!(ds_n, 3);
+        assert_eq!(ds_off, 3);
+        assert_eq!(ds_flags & 0x1000, 0x1000);
+        assert_eq!(ds_flags & 0x100000, 0);
+        assert_eq!(ds_store.as_deref(), Some(&b"NEW"[..]));
+        assert_eq!(hole_n, 2);
+        assert_eq!(hole_off, 5);
+        assert_eq!(hole_dirty.as_slice(), b"AB\0\0ZZ");
+        assert_eq!(hole_store.as_deref(), Some(&b"AB\0\0ZZ"[..]));
+        assert_eq!(big_rc, EFBIG);
+        assert_eq!(big_off, DIRTY_CAP as u64);
+        assert_eq!(big_store.as_deref(), Some(&b"OLD"[..]));
+        assert_eq!(app_n, 3);
+        assert_eq!(app_off, 0);
+        assert_eq!(app_dirty.as_slice(), b"OLDNEW");
+        assert_eq!(app_store.as_deref(), Some(&b"OLDNEW"[..]));
+        assert_eq!(send_rc, Ok(3));
+        assert_eq!(send_off, 3);
+        assert_eq!(send_store.as_deref(), Some(&b"NEW"[..]));
+        assert_eq!(at_rc, Ok(2));
+        assert_eq!(at_off, 0);
+        assert_eq!(at_dirty.as_slice(), b"OXY");
+        assert_eq!(at_store.as_deref(), Some(&b"OXY"[..]));
+        assert_eq!(ro_rc, EBADF);
+        assert_eq!(ro_store.as_deref(), Some(&b"OLD"[..]));
+        assert_eq!(empty_n, 0);
+        assert!(empty_clean);
+        assert_eq!(empty_store.as_deref(), Some(&b"OLD"[..]));
+        assert_eq!(pipe_rc, EBADF);
+        assert_eq!(pipe_pw, ESPIPE);
+        assert!(gone);
+        crate::serial_println!("[ok]");
+    }
+
     fn file_fd(name: &str) -> Fd {
         Fd::File {
             name: name.into(),
             offset: 0,
             accmode: 2,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: None,
             ofd: fresh_ofd(),
@@ -7271,6 +7510,20 @@ mod tests {
             offset,
             accmode,
             append: false,
+            sync: 0,
+            nonblock: false,
+            dirty: None,
+            ofd: fresh_ofd(),
+        }
+    }
+
+    fn file_sync(name: &str, accmode: u8, offset: u64, append: bool, bits: u64) -> Fd {
+        Fd::File {
+            name: name.into(),
+            offset,
+            accmode,
+            append,
+            sync: bits,
             nonblock: false,
             dirty: None,
             ofd: fresh_ofd(),
@@ -7283,6 +7536,7 @@ mod tests {
             offset: 0,
             accmode: 2,
             append: true,
+            sync: 0,
             nonblock: false,
             dirty: None,
             ofd: fresh_ofd(),
@@ -7295,6 +7549,7 @@ mod tests {
             offset: 0,
             accmode: 2,
             append: false,
+            sync: 0,
             nonblock: false,
             dirty: Some(bytes.to_vec()),
             ofd: fresh_ofd(),
