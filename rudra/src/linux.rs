@@ -46,11 +46,16 @@
 //! `sched_setaffinity` хранит маску целиком. x2APIC есть.
 //! `link` на ext2 — второе имя того же inode. Каталог — `EPERM`,
 //! счётчик 65535 — `EMLINK`, ext4 — `EROFS`, ramdisk — `EOPNOTSUPP`.
+//! `truncate` и `ftruncate` ставят длину. Каталог по пути — `EISDIR`,
+//! отрицательная длина — `EINVAL`, не файл для записи у `ftruncate` —
+//! `EINVAL`. Дыра ext2 читается нулями. Грязный образ fd укорачивается
+//! или дополняется нулями, чтобы `close` не вернул старый хвост.
 //! `symlink` пишет цель как содержимое файла.
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -481,6 +486,7 @@ fn fs_err(e: crate::fs::FsError) -> u64 {
         RoFs => EROFS,
         NotSup => EOPNOTSUPP,
         Mlink => EMLINK,
+        FBig => EFBIG,
     }
 }
 
@@ -701,31 +707,8 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         72 => sys_fcntl(a1, a2, a3),
         73 => 0, // flock: блокировки нет
         74 | 75 => sys_fsync(a1),
-        76 => {
-            // truncate
-            let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
-            if a2 == 0 {
-                if let Err(e) = crate::fs::write_canon(&canon, &[]) {
-                    return fs_err(e);
-                }
-            }
-            0
-        }
-        77 => {
-            // ftruncate
-            match fd_name(a1) {
-                Some(name) => {
-                    if a2 == 0 {
-                        if let Err(e) = crate::fs::write_canon(&name, &[]) {
-                            return fs_err(e);
-                        }
-                    }
-                    0
-                }
-                None => EBADF,
-            }
-        }
+        76 => sys_truncate(a1, a2),
+        77 => sys_ftruncate(a1, a2),
         78 | 217 => sys_getdents64(a1, a2, a3),
         79 => {
             // getcwd
@@ -2175,12 +2158,91 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
     }
 }
 
-fn fd_name(fd: u64) -> Option<String> {
-    with_fd(fd, |f| match f {
-        Fd::File { name, .. } => Some(name.clone()),
-        _ => None,
-    })
-    .ok().flatten()
+/// Обычный файл, открытый на запись. Каталог, канал, сокет и `O_RDONLY` —
+/// `EINVAL`, как у Linux: это не отсутствие номера.
+fn ftruncate_target(f: &Fd) -> Result<String, u64> {
+    match f {
+        Fd::File { name, accmode, .. } if *accmode != 0 => Ok(name.clone()),
+        _ => Err(EINVAL),
+    }
+}
+
+fn sys_truncate(path_ptr: u64, len: u64) -> u64 {
+    if (len as i64) < 0 {
+        return EINVAL;
+    }
+    let Some(path) = task::copy_user_cstr(path_ptr, 256) else { return EFAULT };
+    let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+    commit_truncate(&canon, len)
+}
+
+fn sys_ftruncate(fd: u64, len: u64) -> u64 {
+    if (len as i64) < 0 {
+        return EINVAL;
+    }
+    match with_fd(fd, |f| ftruncate_target(f)) {
+        Err(e) => e,
+        Ok(Err(e)) => e,
+        Ok(Ok(name)) => commit_truncate(&name, len),
+    }
+}
+
+/// Сначала хранилище, потом грязные образы. Таблицы fd берутся до ext2:
+/// запись файла уже держит fd и только потом хранилище.
+fn commit_truncate(path: &str, len: u64) -> u64 {
+    let mut tables = task::fd_tables();
+    tables.sort_by_key(|t| Arc::as_ptr(t) as usize);
+    tables.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    let mut guards = Vec::new();
+    for t in &tables {
+        guards.push(t.lock());
+    }
+    let r = crate::fs::truncate(path, len);
+    if r.is_ok() {
+        let n = len as usize;
+        for g in guards.iter_mut() {
+            resize_dirty_in(g, path, n);
+        }
+    }
+    drop(guards);
+    match r {
+        Ok(()) => 0,
+        Err(e) => fs_err(e),
+    }
+}
+
+fn same_file(path: &str, name: &str) -> bool {
+    if path == name {
+        return true;
+    }
+    if crate::ext2::mounted() {
+        return crate::ext2::ino_of(path).is_some_and(|ino| crate::ext2::ino_of(name) == Some(ino));
+    }
+    false
+}
+
+fn resize_dirty_in(fds: &mut Fds, path: &str, len: usize) {
+    for slot in fds.iter_mut().flatten() {
+        if let Fd::File {
+            name,
+            dirty: Some(data),
+            ..
+        } = slot
+        {
+            if same_file(path, name) {
+                if data.len() > len {
+                    data.truncate(len);
+                } else if data.len() < len {
+                    data.resize(len, 0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_fit_dirty(fds: &mut Fds, path: &str, len: usize) {
+    resize_dirty_in(fds, path, len);
 }
 
 /// `fsync` и `fdatasync`. Отдельной метаданной нет, поэтому оба пишут
@@ -4180,6 +4242,80 @@ mod tests {
         let n = crate::fs::read_path(b"/fsync-proof.txt", &mut buf) as usize;
         assert_eq!(&buf[..n], b"new-bytes");
         assert!(crate::fs::delete_path(b"/fsync-proof.txt"));
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn truncate_sets_size_and_resizes_the_dirty_image() {
+        crate::serial_print!("test truncate_sets_size_and_resizes_the_dirty_image... ");
+        assert_eq!(sys_ftruncate(3, 1u64 << 63), EINVAL);
+        assert_eq!(sys_truncate(1, 1u64 << 63), EINVAL);
+        assert_eq!(sys_ftruncate(3, 4), EPERM);
+
+        let rdonly = Fd::File {
+            name: "/tr-ro".into(),
+            offset: 0,
+            accmode: 0,
+            append: false,
+            nonblock: false,
+            dirty: None,
+        };
+        assert_eq!(ftruncate_target(&rdonly), Err(EINVAL));
+        assert_eq!(
+            ftruncate_target(&Fd::Pipe { id: 0, writable: true }),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            ftruncate_target(&Fd::Dir {
+                prefix: "/".into(),
+                idx: 0,
+                nonblock: false,
+            }),
+            Err(EINVAL)
+        );
+        assert_eq!(ftruncate_target(&Fd::console(true)), Err(EINVAL));
+        assert_eq!(ftruncate_target(&Fd::Udp { id: 0 }), Err(EINVAL));
+        assert_eq!(ftruncate_target(&Fd::Epoll { id: 0 }), Err(EINVAL));
+
+        assert!(crate::fs::write_path(b"/tr-dirty", b"abcdef") > 0);
+        assert!(crate::fs::mkdir("/tr-ddir").is_ok());
+        assert_eq!(commit_truncate("/tr-ddir", 1), EISDIR);
+        assert_eq!(commit_truncate("/tr-nope", 1), ENOENT);
+        assert!(crate::fs::rmdir("/tr-ddir").is_ok());
+
+        let mut fds = Fds::new(alloc::vec![Some(Fd::File {
+            name: "/tr-dirty".into(),
+            offset: 9,
+            accmode: 1,
+            append: false,
+            nonblock: false,
+            dirty: Some(alloc::vec![
+                b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H',
+            ]),
+        })]);
+        assert_eq!(commit_truncate("/tr-dirty", 3), 0);
+        resize_dirty_in(&mut fds, "/tr-dirty", 3);
+        match &fds[0] {
+            Some(Fd::File {
+                offset,
+                dirty: Some(data),
+                ..
+            }) => {
+                assert_eq!(data.as_slice(), b"ABC");
+                assert_eq!(*offset, 9);
+            }
+            _ => panic!("dirty"),
+        }
+        let closed = fds[0].take().unwrap();
+        assert_eq!(finish_close(closed, 0), 0);
+        let mut buf = [0u8; 8];
+        let n = crate::fs::read_path(b"/tr-dirty", &mut buf) as usize;
+        assert_eq!(&buf[..n], b"ABC");
+        assert_eq!(commit_truncate("/tr-dirty", 5), 0);
+        let n = crate::fs::read_path(b"/tr-dirty", &mut buf) as usize;
+        assert_eq!(n, 5);
+        assert_eq!(&buf[..n], b"ABC\0\0");
+        assert!(crate::fs::delete_path(b"/tr-dirty"));
         crate::serial_println!("[ok]");
     }
 

@@ -124,7 +124,7 @@ GitHub Actions после тестов ядра собирает образ и �
 | 72 | fcntl. `F_SETFL` хранит `O_NONBLOCK` и `O_APPEND` файла; чужой бит — `EINVAL` до поиска fd |
 | 73 | flock: успех, блокировки нет |
 | 74, 75 | fsync, fdatasync: грязный образ файла пишется и остаётся в fd. Каталог и чистый файл — успех. Канал, сокет, консоль и epoll — `EINVAL` |
-| 76, 77 | truncate / ftruncate только до нуля |
+| 76, 77 | truncate / ftruncate ставят длину. Каталог по пути — `EISDIR`, отрицательная длина — `EINVAL`, у ftruncate не файл для записи — `EINVAL`. Дыра ext2 — нули. Длиннее 1 МиБ или адресации inode — `EFBIG`. ext4 — `EROFS`. Грязный образ fd укорачивается или дополняется нулями |
 | 78, 217 | getdents64 |
 | 79, 80 | getcwd, chdir |
 | 82, 83, 84, 87 | rename, mkdir, rmdir, unlink |

@@ -4844,6 +4844,12 @@ pub fn proc_counts() -> (u64, u64) {
     (created, running)
 }
 
+/// Таблицы fd всех задач. `CLONE_FILES` повторяет один и тот же `Arc`.
+/// `TASKS` отпущен: вызывающий берёт локи таблиц сам.
+pub fn fd_tables() -> Vec<Arc<Mutex<crate::linux::Fds>>> {
+    with_tasks(|tasks| tasks.iter().flatten().map(|t| t.fds.clone()).collect())
+}
+
 /// Доступ к текущей задаче под TASKS-локом.
 pub fn with_current_task<R>(f: impl FnOnce(&mut Task) -> R) -> Option<R> {
     let cur = current_slot();

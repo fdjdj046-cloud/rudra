@@ -15,6 +15,8 @@
 //! Старый `gdt_csum` без `metadata_csum` проверяет дескриптор группы crc16.
 //! Запись такого тома — `EROFS`. `link` добавляет имя к тому же inode и
 //! увеличивает `i_links_count`; каталог — `EPERM`, счётчик 65535 — `EMLINK`.
+//! `truncate` ставит `i_size`: усечение обнуляет хвост блока и отдаёт
+//! следующие блоки, рост оставляет дыру.
 //! Журнал с `RECOVER` проигрывается в память
 //! и диск не меняет: суперблок jbd2 v2, revoke, 64bit и csum v3. `s_start == 0`
 //! значит, что журнал чистый. Иной журнал отвергает монтирование. `RFS2`
@@ -306,6 +308,17 @@ pub fn link(old: &str, new: &str) -> Result<(), FsError> {
     with_vol(|v| v.link_at(old, new)).unwrap_or(Err(FsError::Io))
 }
 
+/// Сколько байт адресуют 12 прямых и один косвенный блок. Нет тома — `None`.
+pub fn max_file_len() -> Option<u64> {
+    with_vol(|v| Some(v.max_span())).flatten()
+}
+
+/// Поставить размер. `RoFs` до поиска. Каталог — `IsDir`, не обычный файл —
+/// `Inval`. Длиннее `TRUNC_CAP` или `max_span` — `FBig`, диск не меняется.
+pub fn truncate(path: &str, len: u64) -> Result<(), FsError> {
+    with_vol(|v| v.truncate_at(path, len)).unwrap_or(Err(FsError::Io))
+}
+
 pub fn rename(old: &str, new: &str) -> Result<(), FsError> {
     with_vol(|v| v.rename_at(old, new)).unwrap_or(Err(FsError::Io))
 }
@@ -480,6 +493,10 @@ impl Vol {
 
     fn ptrs(&self) -> u32 {
         (self.block_size / 4) as u32
+    }
+
+    fn max_span(&self) -> u64 {
+        (12u64 + self.ptrs() as u64).saturating_mul(self.block_size as u64)
     }
 
     fn read_block(&self, block: impl Into<u64>, buf: &mut [u8]) -> Result<(), FsError> {
@@ -1170,6 +1187,167 @@ impl Vol {
             put_u32(inode, 40 + 52, 0);
         }
         Ok(())
+    }
+
+    fn free_dib(&mut self, inode: &mut [u8]) -> Result<(), FsError> {
+        let dib = get_u32(inode, 40 + 52);
+        if dib == 0 {
+            return Ok(());
+        }
+        let mut top = vec![0u8; self.block_size];
+        self.read_block(dib, &mut top)?;
+        let n = self.ptrs() as usize;
+        for i in 0..n {
+            let sib = get_u32(&top, i * 4);
+            if sib == 0 {
+                continue;
+            }
+            let mut blk = vec![0u8; self.block_size];
+            self.read_block(sib, &mut blk)?;
+            for j in 0..n {
+                let b = get_u32(&blk, j * 4);
+                if b != 0 {
+                    self.free_block(b);
+                }
+            }
+            self.free_block(sib);
+        }
+        self.free_block(dib);
+        put_u32(inode, 40 + 52, 0);
+        Ok(())
+    }
+
+    fn set_isize(&self, inode: &mut [u8], len: u64) {
+        put_u32(inode, 4, len as u32);
+        if inode.len() >= 112 && get_u32(inode, 32) & HUGE_FL != 0 {
+            put_u32(inode, 108, (len >> 32) as u32);
+        }
+        put_u32(inode, 20, 0);
+    }
+
+    /// Секторы по 512 байт: занятые блоки данных и сам косвенный блок.
+    fn block_sectors(&self, inode: &[u8]) -> Result<u32, FsError> {
+        let mut n = 0u32;
+        for i in 0..12 {
+            if get_u32(inode, 40 + i * 4) != 0 {
+                n += 1;
+            }
+        }
+        let sib = get_u32(inode, 40 + 48);
+        if sib != 0 {
+            n += 1;
+            let mut blk = vec![0u8; self.block_size];
+            self.read_block(sib, &mut blk)?;
+            for i in 0..self.ptrs() as usize {
+                if get_u32(&blk, i * 4) != 0 {
+                    n += 1;
+                }
+            }
+        }
+        Ok(n.saturating_mul((self.block_size / 512) as u32))
+    }
+
+    fn zero_tail(&self, ino: u32, inode: &[u8], len: u64) -> Result<(), FsError> {
+        let bs = self.block_size as u64;
+        if len == 0 || len % bs == 0 {
+            return Ok(());
+        }
+        let iblock = (len / bs) as u32;
+        let disk = self.map_block(ino, inode, iblock)?;
+        if disk == 0 {
+            return Ok(());
+        }
+        let mut blk = vec![0u8; self.block_size];
+        self.read_block(disk, &mut blk)?;
+        let inner = (len % bs) as usize;
+        blk[inner..].fill(0);
+        self.write_block(disk, &blk)
+    }
+
+    /// Усечь до `len`. Хвост частичного блока затирается, блоки с индексом
+    /// не ниже новой длины освобождаются. Иначе рост снова прочитал бы старые
+    /// байты: дыра — это нулевой указатель, а не «блок ещё лежит».
+    fn shrink_to(&mut self, ino: u32, inode: &mut Vec<u8>, len: u64) -> Result<(), FsError> {
+        self.zero_tail(ino, inode, len)?;
+        let bs = self.block_size as u64;
+        let keep = if len == 0 {
+            0u32
+        } else {
+            ((len + bs - 1) / bs) as u32
+        };
+        for i in keep..12 {
+            let b = get_u32(inode, 40 + i as usize * 4);
+            if b != 0 {
+                self.free_block(b);
+                put_u32(inode, 40 + i as usize * 4, 0);
+            }
+        }
+        let sib = get_u32(inode, 40 + 48);
+        if sib != 0 {
+            let mut blk = vec![0u8; self.block_size];
+            self.read_block(sib, &mut blk)?;
+            let n = self.ptrs();
+            let mut any = false;
+            for i in 0..n {
+                let logical = 12 + i;
+                let b = get_u32(&blk, i as usize * 4);
+                if logical >= keep {
+                    if b != 0 {
+                        self.free_block(b);
+                        put_u32(&mut blk, i as usize * 4, 0);
+                    }
+                } else if b != 0 {
+                    any = true;
+                }
+            }
+            if any {
+                self.write_block(sib, &blk)?;
+            } else {
+                self.free_block(sib);
+                put_u32(inode, 40 + 48, 0);
+            }
+        }
+        if keep <= 12 + self.ptrs() {
+            self.free_dib(inode)?;
+        }
+        self.set_isize(inode, len);
+        let sectors = self.block_sectors(inode)?;
+        put_u32(inode, 28, sectors);
+        self.write_inode(ino, inode)
+    }
+
+    fn truncate_at(&mut self, path: &str, len: u64) -> Result<(), FsError> {
+        self.ro()?;
+        if path.is_empty() {
+            return Err(FsError::NoEnt);
+        }
+        let ino = self.lookup(path)?;
+        let mut inode = self.read_inode(ino)?;
+        let typ = get_u16(&inode, 0) & 0xF000;
+        if typ == 0x4000 {
+            return Err(FsError::IsDir);
+        }
+        if typ != 0x8000 && typ != 0 {
+            return Err(FsError::Inval);
+        }
+        if get_u32(&inode, 32) & EXTENTS_FL != 0 {
+            return Err(FsError::NotSup);
+        }
+        let limit = self.max_span().min(crate::fs::TRUNC_CAP);
+        if len > limit {
+            return Err(FsError::FBig);
+        }
+        let old = inode_bytes(&inode);
+        if old == len {
+            return Ok(());
+        }
+        if len < old {
+            self.shrink_to(ino, &mut inode, len)?;
+        } else {
+            self.set_isize(&mut inode, len);
+            self.write_inode(ino, &inode)?;
+        }
+        self.flush()
     }
 
     fn write_data(&mut self, ino: u32, data: &[u8]) -> Result<(), FsError> {
@@ -3552,6 +3730,207 @@ mod tests {
         assert!(drop_c.is_ok());
         assert!(!c_gone);
         assert_eq!(ro, Err(FsError::RoFs));
+        assert!(!mounted());
+        serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn ext2_truncate_sets_the_size() {
+        serial_print!("test ext2_truncate_sets_the_size... ");
+        use crate::fs::{self, FsError};
+
+        assert!(fs::write_path(b"/tr-rfs", b"abcdefghij") > 0);
+        let missing = fs::truncate("/tr-nope", 1);
+        let missing_big = fs::truncate("/tr-nope", fs::TRUNC_CAP + 1);
+        let made = fs::mkdir("/tr-dir");
+        let dir = fs::truncate("/tr-dir", 1);
+        let dir_big = fs::truncate("/tr-dir", fs::TRUNC_CAP + 1);
+        let proc_f = fs::truncate("/proc/uptime", 1);
+        let used_before = fs::test_ram_used();
+        let same = fs::truncate("/tr-rfs", 10);
+        let used_same = fs::test_ram_used();
+        let shrunk = fs::truncate("/tr-rfs", 4);
+        let used_shrink = fs::test_ram_used();
+        let mut short = [0u8; 8];
+        let nshort = fs::read_at("/tr-rfs", 0, &mut short);
+        let grown = fs::truncate("/tr-rfs", 7);
+        let mut mid = [0u8; 8];
+        let nmid = fs::read_at("/tr-rfs", 0, &mut mid);
+        let big = fs::truncate("/tr-rfs", fs::TRUNC_CAP + 1);
+        let big_sz = fs::size_of("/tr-rfs");
+        let old_used = fs::test_ram_leave(8);
+        let nospc = fs::truncate("/tr-rfs", 32);
+        let nospc_sz = fs::size_of("/tr-rfs");
+        fs::test_ram_data_used(old_used);
+        let gone = fs::unlink("/tr-rfs");
+        let dir_rm = fs::rmdir("/tr-dir");
+
+        assert_eq!(mount_memory(tiny_ext2(false)), Ok(()));
+        let ex_miss = fs::truncate("/nope", 3);
+        let ex_miss_big = fs::truncate("/nope", fs::TRUNC_CAP + 1);
+        let ex_dir_made = fs::mkdir("/d");
+        let ex_dir = fs::truncate("/d", 1);
+        let ex_same = fs::truncate("/a", 4);
+        let mut same4 = [0u8; 4];
+        let nsame = fs::read_at("/a", 0, &mut same4);
+        let cut = fs::truncate("/a", 2);
+        let mut two = [0u8; 2];
+        let ntwo = fs::read_at("/a", 0, &mut two);
+        let grow6 = fs::truncate("/a", 6);
+        let mut six = [0u8; 6];
+        let nsix = fs::read_at("/a", 0, &mut six);
+        let linked = fs::link("/a", "/b");
+        let mut fds = crate::linux::Fds::new(alloc::vec![
+            Some(crate::linux::Fd::File {
+                name: alloc::string::String::from("/b"),
+                offset: 9,
+                accmode: 1,
+                append: false,
+                nonblock: false,
+                dirty: Some(alloc::vec![
+                    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9',
+                ]),
+            }),
+            Some(crate::linux::Fd::Pipe { id: 0, writable: true }),
+            Some(crate::linux::Fd::File {
+                name: alloc::string::String::from("/a"),
+                offset: 4,
+                accmode: 2,
+                append: false,
+                nonblock: false,
+                dirty: Some(alloc::vec![
+                    b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'J',
+                ]),
+            }),
+        ]);
+        let cut3 = fs::truncate("/a", 3);
+        crate::linux::test_fit_dirty(&mut fds, "/a", 3);
+        let dirty_b = match &fds[0] {
+            Some(crate::linux::Fd::File {
+                dirty: Some(d),
+                offset,
+                ..
+            }) => Some((d.clone(), *offset)),
+            _ => None,
+        };
+        let dirty_a = match &fds[2] {
+            Some(crate::linux::Fd::File {
+                dirty: Some(d),
+                offset,
+                ..
+            }) => Some((d.clone(), *offset)),
+            _ => None,
+        };
+        let pipe_kept = matches!(&fds[1], Some(crate::linux::Fd::Pipe { .. }));
+        let sz3_a = fs::size_of("/a");
+        let sz3_b = fs::size_of("/b");
+        let mut three = [0u8; 3];
+        let nthree = fs::read_at("/b", 0, &mut three);
+        let body = alloc::vec![b'Q'; 4096];
+        let wrote = fs::write_canon("/a", &body);
+        let mut poison = alloc::vec![0u8; 4096];
+        poison[..3].copy_from_slice(b"ZZZ");
+        let poked = fs::page_cache_poke("/b", &poison);
+        let mut cached = alloc::vec![0u8; 4096];
+        let ncached = fs::read_at("/b", 0, &mut cached);
+        let saw_poison = ncached == 4096 && &cached[..3] == b"ZZZ";
+        let cut1000 = fs::truncate("/a", 1000);
+        let mut after = alloc::vec![0u8; 4096];
+        let nafter = fs::read_at("/b", 0, &mut after);
+        let grow1500 = fs::truncate("/a", 1500);
+        let mut hole = alloc::vec![0u8; 1500];
+        let nhole = fs::read_at("/a", 0, &mut hole);
+        let q_prefix = nhole == 1500 && hole[..1000].iter().all(|b| *b == b'Q');
+        let z_tail = nhole == 1500 && hole[1000..].iter().all(|b| *b == 0);
+        let cap = max_file_len();
+        let at_cap = match cap {
+            Some(n) => fs::truncate("/a", n).map(|_| n),
+            None => Err(FsError::Io),
+        };
+        let mut endb = [0u8; 4];
+        let nend = cap
+            .map(|n| fs::read_at("/a", n - 4, &mut endb))
+            .unwrap_or(-1);
+        let sz_cap = fs::size_of("/a");
+        let too_big = match cap {
+            Some(n) => fs::truncate("/a", n + 1),
+            None => Err(FsError::Io),
+        };
+        let past_mib = fs::truncate("/a", fs::TRUNC_CAP + 1);
+        let sz_after_big = fs::size_of("/a");
+        drop(body);
+        unmount_memory();
+
+        assert_eq!(mount_memory(tiny_ext2(true)), Ok(()));
+        let ro = fs::truncate("/a", 1);
+        let ro_miss = fs::truncate("/no-such", 1);
+        let ro_sz = fs::size_of("/a");
+        unmount_memory();
+
+        assert_eq!(missing, Err(FsError::NoEnt));
+        assert_eq!(missing_big, Err(FsError::NoEnt));
+        assert!(made.is_ok());
+        assert_eq!(dir, Err(FsError::IsDir));
+        assert_eq!(dir_big, Err(FsError::IsDir));
+        assert_eq!(proc_f, Err(FsError::Inval));
+        assert!(same.is_ok());
+        assert_eq!(used_same, used_before);
+        assert!(shrunk.is_ok());
+        assert_eq!(used_shrink, used_before);
+        assert_eq!(nshort, 4);
+        assert_eq!(&short[..4], b"abcd");
+        assert!(grown.is_ok());
+        assert_eq!(nmid, 7);
+        assert_eq!(&mid[..7], b"abcd\0\0\0");
+        assert_eq!(big, Err(FsError::FBig));
+        assert_eq!(big_sz, 7);
+        assert_eq!(nospc, Err(FsError::NoSpc));
+        assert_eq!(nospc_sz, 7);
+        assert!(gone.is_ok());
+        assert!(dir_rm.is_ok());
+
+        assert_eq!(ex_miss, Err(FsError::NoEnt));
+        assert_eq!(ex_miss_big, Err(FsError::NoEnt));
+        assert!(ex_dir_made.is_ok());
+        assert_eq!(ex_dir, Err(FsError::IsDir));
+        assert!(ex_same.is_ok());
+        assert_eq!(nsame, 4);
+        assert_eq!(&same4, b"data");
+        assert!(cut.is_ok());
+        assert_eq!(ntwo, 2);
+        assert_eq!(&two, b"da");
+        assert!(grow6.is_ok());
+        assert_eq!(nsix, 6);
+        assert_eq!(&six, b"da\0\0\0\0");
+        assert!(linked.is_ok());
+        assert!(cut3.is_ok());
+        assert_eq!(dirty_b, Some((alloc::vec![b'0', b'1', b'2'], 9)));
+        assert_eq!(dirty_a, Some((alloc::vec![b'A', b'B', b'C'], 4)));
+        assert!(pipe_kept);
+        assert_eq!(sz3_a, 3);
+        assert_eq!(sz3_b, 3);
+        assert_eq!(nthree, 3);
+        assert_eq!(&three, b"da\0");
+        assert!(wrote.is_ok());
+        assert!(poked);
+        assert!(saw_poison);
+        assert!(cut1000.is_ok());
+        assert_eq!(nafter, 1000);
+        assert_eq!(after[0], b'Q');
+        assert_ne!(&after[..3], b"ZZZ");
+        assert!(grow1500.is_ok());
+        assert!(q_prefix);
+        assert!(z_tail);
+        assert_eq!(at_cap.as_ref().ok().copied(), cap);
+        assert_eq!(nend, 4);
+        assert_eq!(&endb, &[0, 0, 0, 0]);
+        assert_eq!(sz_cap, cap.unwrap() as isize);
+        assert_eq!(too_big, Err(FsError::FBig));
+        assert_eq!(past_mib, Err(FsError::FBig));
+        assert_eq!(sz_after_big, cap.unwrap() as isize);
+        assert_eq!(ro, Err(FsError::RoFs));
+        assert_eq!(ro_miss, Err(FsError::RoFs));
+        assert_eq!(ro_sz, 4);
         assert!(!mounted());
         serial_println!("[ok]");
     }

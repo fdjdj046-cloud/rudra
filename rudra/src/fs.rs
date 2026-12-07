@@ -47,7 +47,13 @@ pub enum FsError {
     NotSup,
     /// `i_links_count` уже 65535.
     Mlink,
+    /// Размер не влезает в поле inode или в предел `TRUNC_CAP`.
+    FBig,
 }
+
+/// Дольше этого `truncate` не ставит длину. `read_canon` собирает файл
+/// целиком, а грязный образ fd и `pwrite` уже отвергают хвост за 1 МиБ.
+pub const TRUNC_CAP: u64 = 1024 * 1024;
 
 /// Базовый образ ramdisk, собранный pack_rfs.py из rootfs при сборке ядра.
 static BASE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rfs.img"));
@@ -256,6 +262,49 @@ impl RamFs {
         wr32(&mut self.storage, base + NAME_LEN + 4, data.len() as u32);
         self.set_data_used(used + data.len());
         data.len() as isize
+    }
+
+    /// Поставить длину. Усечение только прячет хвост полем size: старый
+    /// блок остаётся, но рост копирует уже укороченный размер и добивает
+    /// нулями, поэтому спрятанные байты не возвращаются. Рост выделяет
+    /// новый блок; если он не влезает — `NoSpc`, размер прежний.
+    fn truncate_file(&mut self, name: &str, len: usize) -> Result<(), FsError> {
+        if name.is_empty() || name.len() >= NAME_LEN {
+            return Err(FsError::Inval);
+        }
+        if name == "/" {
+            return Err(FsError::IsDir);
+        }
+        let slot = self.find_slot(name).ok_or(FsError::NoEnt)?;
+        if self.is_dir_slot(slot) {
+            return Err(FsError::IsDir);
+        }
+        let (off, size) = self.entry(slot);
+        if size as usize == len {
+            return Ok(());
+        }
+        if len < size as usize {
+            let base = TABLE_OFF + slot * ENTRY_SIZE;
+            wr32(&mut self.storage, base + NAME_LEN + 4, len as u32);
+            return Ok(());
+        }
+        let used = self.data_used();
+        if DATA_OFF.saturating_add(used).saturating_add(len) > DISK_SIZE {
+            return Err(FsError::NoSpc);
+        }
+        let mut data = vec![0u8; len];
+        let keep = size as usize;
+        if keep > 0 {
+            let start = DATA_OFF + off as usize;
+            data[..keep].copy_from_slice(&self.storage[start..start + keep]);
+        }
+        let start = DATA_OFF + used;
+        self.storage[start..start + len].copy_from_slice(&data);
+        let base = TABLE_OFF + slot * ENTRY_SIZE;
+        wr32(&mut self.storage, base + NAME_LEN, used as u32);
+        wr32(&mut self.storage, base + NAME_LEN + 4, len as u32);
+        self.set_data_used(used + len);
+        Ok(())
     }
 
     /// Удалить файл. Каталог не трогает.
@@ -784,8 +833,8 @@ pub fn nlink_of(name: &str) -> u64 {
 /// Попадание читает из памяти, не идя на диск; промах по ровно 4 КиБ,
 /// прочитанным с устройства целиком, заполняет слот. Частичные головной
 /// и хвостовой куски читаются с устройства без кэширования. Запись файла
-/// (write_canon), unlink и rename выкидывают слоты этого имени и, на ext2,
-/// всех остальных имён того же inode: жёсткая ссылка делит данные.
+/// (write_canon), truncate, unlink и rename выкидывают слоты этого имени и,
+/// на ext2, всех остальных имён того же inode: жёсткая ссылка делит данные.
 /// Проверка записи ext2 идёт в блочный слой и этот кэш не видит.
 const PAGE_SLOTS: usize = 16;
 const PAGE_SZ: usize = 4096;
@@ -881,6 +930,25 @@ fn page_inval(name: &str) {
             }
         }
     });
+}
+
+#[cfg(test)]
+pub(crate) fn test_ram_used() -> usize {
+    fs().data_used()
+}
+
+#[cfg(test)]
+pub(crate) fn test_ram_leave(room: usize) -> usize {
+    let mut g = fs();
+    let old = g.data_used();
+    let room = room.min(DISK_SIZE - DATA_OFF);
+    g.set_data_used(DISK_SIZE - DATA_OFF - room);
+    old
+}
+
+#[cfg(test)]
+pub(crate) fn test_ram_data_used(n: usize) {
+    fs().set_data_used(n);
 }
 
 #[cfg(test)]
@@ -1129,6 +1197,33 @@ pub fn link(old: &str, new: &str) -> Result<(), FsError> {
         return Err(FsError::Perm);
     }
     Err(FsError::NotSup)
+}
+
+/// Поставить размер файла. Каталог — `IsDir`, нет пути — `NoEnt`.
+/// ext4 — `RoFs` до поиска. Длиннее `TRUNC_CAP` или адресации ext2 — `FBig`.
+/// Рост ext2 — дыра (размер растёт, блоки не выделяются). Рост ramdisk
+/// дописывает нули или `NoSpc`. Усечение не воскрешает хвост.
+pub fn truncate(name: &str, len: u64) -> Result<(), FsError> {
+    if synth_children(name).is_some() {
+        return Err(FsError::IsDir);
+    }
+    if synth_body(name).is_some() || synth_mut(name) {
+        return Err(FsError::Inval);
+    }
+    page_inval(name);
+    let r = if ext2_on() {
+        crate::ext2::truncate(name, len)
+    } else if !fs().exists(name) {
+        Err(FsError::NoEnt)
+    } else if fs().is_dir(name) {
+        Err(FsError::IsDir)
+    } else if len > TRUNC_CAP {
+        Err(FsError::FBig)
+    } else {
+        fs().truncate_file(name, len as usize)
+    };
+    page_inval(name);
+    r
 }
 
 pub fn unlink(name: &str) -> Result<(), FsError> {
