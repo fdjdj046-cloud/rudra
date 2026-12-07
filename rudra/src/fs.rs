@@ -49,6 +49,19 @@ pub enum FsError {
     Mlink,
     /// Размер не влезает в поле inode или в предел `TRUNC_CAP`.
     FBig,
+    /// Слишком много переходов по символьным ссылкам.
+    Loop,
+    /// Канонический путь длиннее `PATH_MAX`.
+    NameTooLong,
+}
+
+/// Что лежит по точному пути, без перехода по ссылке.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Missing,
+    Dir,
+    Other,
+    Symlink(Vec<u8>),
 }
 
 /// Дольше этого `truncate` не ставит длину. `read_canon` собирает файл
@@ -397,6 +410,31 @@ impl RamFs {
         Ok(())
     }
 
+    /// Новая символьная ссылка. Цель — байты файла, тип — `0120777`.
+    /// Существующее имя — `Exist`, в том числе если это уже ссылка.
+    fn make_symlink(&mut self, name: &str, target: &[u8]) -> Result<(), FsError> {
+        if name.is_empty() || name == "/" || name.len() >= NAME_LEN || name.contains('\0') {
+            return Err(FsError::Inval);
+        }
+        let leaf = match name.rfind('/') {
+            Some(i) => &name[i + 1..],
+            None => name,
+        };
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            return Err(FsError::Inval);
+        }
+        if self.find_slot(name).is_some() {
+            return Err(FsError::Exist);
+        }
+        self.parent_ok(name)?;
+        if self.write(name, target) < 0 {
+            return Err(FsError::NoSpc);
+        }
+        let slot = self.find_slot(name).ok_or(FsError::Io)?;
+        self.modes[slot] = 0xA1FF;
+        Ok(())
+    }
+
     fn mkdir_perm(&mut self, name: &str, perm: u16) -> Result<(), FsError> {
         self.mkdir(name)?;
         self.set_perm(name, perm & 0o777)
@@ -538,6 +576,33 @@ impl RamFs {
         self.find_slot(name)
             .map(|s| self.is_dir_slot(s))
             .unwrap_or(false)
+    }
+
+    fn node_kind(&self, name: &str) -> Result<NodeKind, FsError> {
+        if name == "/" {
+            return Ok(NodeKind::Dir);
+        }
+        let Some(slot) = self.find_slot(name) else {
+            return Ok(NodeKind::Missing);
+        };
+        if self.is_dir_slot(slot) {
+            return Ok(NodeKind::Dir);
+        }
+        if self.modes[slot] & 0xF000 == 0xA000 {
+            let size = self.entry(slot).1 as usize;
+            if size > 4096 {
+                return Err(FsError::Io);
+            }
+            let mut buf = vec![0u8; size];
+            if size > 0 {
+                let n = self.read_at(name, 0, &mut buf);
+                if n != size as isize {
+                    return Err(FsError::Io);
+                }
+            }
+            return Ok(NodeKind::Symlink(buf));
+        }
+        Ok(NodeKind::Other)
     }
 
     /// Прямые дети каталога: только реальные записи, ровно на один компонент глубже.
@@ -1136,7 +1201,10 @@ pub fn mode_of(name: &str) -> Option<u32> {
 }
 
 /// Пишет биты 07777, тип не трогает. Проверки владельца нет.
-pub fn chmod(name: &str, perm: u16) -> Result<(), FsError> {
+/// Последняя ссылка разворачивается: права получает цель.
+pub fn chmod(path: &str, perm: u16) -> Result<(), FsError> {
+    let owned = walk(path, true)?;
+    let name = owned.as_str();
     if synth_children(name).is_some() || synth_body(name).is_some() || synth_mut(name) {
         return Err(FsError::Perm);
     }
@@ -1199,11 +1267,47 @@ pub fn link(old: &str, new: &str) -> Result<(), FsError> {
     Err(FsError::NotSup)
 }
 
+/// Символьная ссылка. Короткий путь на ext2 лежит в `i_block`, длинный —
+/// в блоках, режим остаётся `0120777`. Ramdisk хранит цель байтами файла
+/// и тем же режимом. Существующее имя — `Exist`. ext4 — `RoFs` до поиска.
+/// Пустой путь, `.` и `..` — `Inval`. Пустая цель допустима.
+pub fn symlink(target: &[u8], path: &str) -> Result<(), FsError> {
+    if target.len() > 1024 {
+        return Err(FsError::Inval);
+    }
+    if synth_children(path).is_some() || synth_body(path).is_some() {
+        return Err(FsError::Exist);
+    }
+    if synth_mut(path) {
+        return Err(FsError::Perm);
+    }
+    if ext2_on() {
+        crate::ext2::symlink(target, path)
+    } else {
+        fs().make_symlink(path, target)
+    }
+}
+
+/// Цель ссылки. Не ссылка — `Inval`, нет имени — `NoEnt`. По ссылке не идёт.
+pub fn readlink(path: &str) -> Result<Vec<u8>, FsError> {
+    match classify(path)? {
+        NodeKind::Symlink(target) => Ok(target),
+        NodeKind::Missing => Err(FsError::NoEnt),
+        _ => Err(FsError::Inval),
+    }
+}
+
+pub fn is_symlink(path: &str) -> bool {
+    matches!(classify(path), Ok(NodeKind::Symlink(_)))
+}
+
 /// Поставить размер файла. Каталог — `IsDir`, нет пути — `NoEnt`.
 /// ext4 — `RoFs` до поиска. Длиннее `TRUNC_CAP` или адресации ext2 — `FBig`.
 /// Рост ext2 — дыра (размер растёт, блоки не выделяются). Рост ramdisk
 /// дописывает нули или `NoSpc`. Усечение не воскрешает хвост.
-pub fn truncate(name: &str, len: u64) -> Result<(), FsError> {
+pub fn truncate(path: &str, len: u64) -> Result<(), FsError> {
+    let owned = walk(path, true)?;
+    let name = owned.as_str();
     if synth_children(name).is_some() {
         return Err(FsError::IsDir);
     }
@@ -1279,6 +1383,117 @@ pub fn resolve(cwd: &str, path: &str) -> Option<String> {
     }
 }
 
+const MAX_SYMLINKS: usize = 40;
+
+fn join_path(parts: &[String]) -> Result<String, FsError> {
+    if parts.is_empty() {
+        return Ok(String::from("/"));
+    }
+    let mut s = String::new();
+    for p in parts {
+        s.push('/');
+        s.push_str(p);
+        if s.len() >= PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+    }
+    Ok(s)
+}
+
+fn classify(path: &str) -> Result<NodeKind, FsError> {
+    if path.is_empty() {
+        return Err(FsError::NoEnt);
+    }
+    if path == "/" || synth_children(path).is_some() {
+        return Ok(NodeKind::Dir);
+    }
+    if synth_body(path).is_some() {
+        return Ok(NodeKind::Other);
+    }
+    if ext2_on() {
+        crate::ext2::node_kind(path)
+    } else {
+        fs().node_kind(path)
+    }
+}
+
+/// Разобрать путь по компонентам. `follow_last` — идти по последней ссылке
+/// (`stat`, `open`, `chmod`, `truncate`, `chdir`, `execve`). Промежуточные
+/// ссылки разворачиваются всегда. `..` внутри цели снимает уже пройденный
+/// компонент. Больше 40 переходов — `Loop`. Пустая цель — `NoEnt`.
+/// Висячая последняя компонента остаётся в пути: создание идёт в цель,
+/// а не поверх имени ссылки.
+pub fn walk(path: &str, follow_last: bool) -> Result<String, FsError> {
+    if path.is_empty() {
+        return Err(FsError::NoEnt);
+    }
+    let mut comps: Vec<String> = path
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+        .collect();
+    let mut stack: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut hops = 0usize;
+    while i < comps.len() {
+        let c = comps[i].clone();
+        i += 1;
+        if c.is_empty() || c == "." {
+            continue;
+        }
+        if c == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(c);
+        let is_last = i == comps.len();
+        if is_last && !follow_last {
+            break;
+        }
+        let cur = join_path(&stack)?;
+        match classify(&cur)? {
+            NodeKind::Missing => {
+                if is_last {
+                    return Ok(cur);
+                }
+                return Err(FsError::NoEnt);
+            }
+            NodeKind::Symlink(target) => {
+                hops += 1;
+                if hops > MAX_SYMLINKS {
+                    return Err(FsError::Loop);
+                }
+                stack.pop();
+                if target.is_empty() {
+                    return Err(FsError::NoEnt);
+                }
+                let text = core::str::from_utf8(&target).map_err(|_| FsError::Inval)?;
+                if text.starts_with('/') {
+                    stack.clear();
+                }
+                let parts: Vec<String> = text
+                    .split('/')
+                    .filter(|p| !p.is_empty())
+                    .map(String::from)
+                    .collect();
+                let mut rest = parts;
+                if i < comps.len() {
+                    rest.extend(comps[i..].iter().cloned());
+                }
+                comps.truncate(i);
+                comps.extend(rest);
+            }
+            NodeKind::Dir => {}
+            NodeKind::Other => {
+                if !is_last {
+                    return Err(FsError::NotDir);
+                }
+            }
+        }
+    }
+    join_path(&stack)
+}
+
 fn with_name<R>(path: &[u8], f: impl FnOnce(&str) -> R, default: R) -> R {
     let s = match core::str::from_utf8(path) {
         Ok(s) => s,
@@ -1334,7 +1549,10 @@ pub fn read_file_to_vec(path: &[u8]) -> Option<Vec<u8>> {
 
 /// Прочитать файл по каноническому имени в Vec (для execve). Идёт через
 /// постраничный кэш: повторные execve бинарников не трогают диск.
-pub fn read_canon(name: &str) -> Option<Vec<u8>> {
+/// Последняя ссылка разворачивается: в образ попадает цель, не её текст.
+pub fn read_canon(path: &str) -> Option<Vec<u8>> {
+    let owned = walk(path, true).ok()?;
+    let name = owned.as_str();
     if let Some(text) = synth_body(name) {
         return Some(text.into_bytes());
     }
@@ -1357,7 +1575,10 @@ pub fn delete_canon(name: &str) -> bool {
 }
 
 /// Создать/перезаписать файл по каноническому имени.
-pub fn write_canon(name: &str, data: &[u8]) -> Result<usize, FsError> {
+/// Последняя ссылка разворачивается, поэтому запись не затирает inode ссылки.
+pub fn write_canon(path: &str, data: &[u8]) -> Result<usize, FsError> {
+    let owned = walk(path, true)?;
+    let name = owned.as_str();
     if synth_mut(name) {
         return Err(FsError::Perm);
     }

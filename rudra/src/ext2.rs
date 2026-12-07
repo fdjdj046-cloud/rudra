@@ -16,7 +16,8 @@
 //! Запись такого тома — `EROFS`. `link` добавляет имя к тому же inode и
 //! увеличивает `i_links_count`; каталог — `EPERM`, счётчик 65535 — `EMLINK`.
 //! `truncate` ставит `i_size`: усечение обнуляет хвост блока и отдаёт
-//! следующие блоки, рост оставляет дыру.
+//! следующие блоки, рост оставляет дыру. `symlink` создаёт inode `0120777`:
+//! цель короче 60 байт лежит в `i_block`, длинная — в блоках.
 //! Журнал с `RECOVER` проигрывается в память
 //! и диск не меняет: суперблок jbd2 v2, revoke, 64bit и csum v3. `s_start == 0`
 //! значит, что журнал чистый. Иной журнал отвергает монтирование. `RFS2`
@@ -27,7 +28,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use crate::fs::{parent, FsError};
+use crate::fs::{parent, FsError, NodeKind};
 
 /// Смещение ext2 в общем raw-образе `rudra-1.0.0.img`.
 pub const EMBED_OFF: u64 = 16 * 1024 * 1024;
@@ -49,6 +50,20 @@ const HUGE_FL: u32 = 0x40000;
 const EXTENT_MAGIC: u16 = 0xF30A;
 const EXT2_FT_REG: u8 = 1;
 const EXT2_FT_DIR: u8 = 2;
+const EXT2_FT_SYMLINK: u8 = 7;
+
+fn dir_file_type(mode: u16) -> u8 {
+    match mode & 0xF000 {
+        0x1000 => 5,
+        0x2000 => 3,
+        0x4000 => EXT2_FT_DIR,
+        0x6000 => 4,
+        0x8000 => EXT2_FT_REG,
+        0xA000 => EXT2_FT_SYMLINK,
+        0xC000 => 6,
+        _ => 0,
+    }
+}
 const ROOT_INO: u32 = 2;
 
 struct Vol {
@@ -301,6 +316,30 @@ pub fn unlink(path: &str) -> Result<(), FsError> {
 /// все имена жёсткой ссылки.
 pub fn ino_of(path: &str) -> Option<u32> {
     with_vol(|v| v.lookup(path).ok()).flatten()
+}
+
+/// `i_blocks` ссылки: 0 — цель в `i_block`, иначе цель в блоках данных.
+#[cfg(test)]
+pub(crate) fn test_i_blocks(path: &str) -> Option<u32> {
+    with_vol(|v| {
+        let ino = v.lookup(path).ok()?;
+        let inode = v.read_inode(ino).ok()?;
+        Some(get_u32(&inode, 28))
+    })
+    .flatten()
+}
+
+/// Вид inode по точному пути. `NoEnt` поиска — `Missing`, не ошибка.
+pub fn node_kind(path: &str) -> Result<NodeKind, FsError> {
+    with_vol(|v| v.node_kind(path)).unwrap_or(Err(FsError::Io))
+}
+
+/// Новая символьная ссылка. `RoFs` до поиска. Цель короче 60 байт пишется
+/// в `i_block` (`i_blocks` = 0). Длинная — в блоки, режим остаётся `0120777`.
+pub fn symlink(target: &[u8], path: &str) -> Result<(), FsError> {
+    let uid = crate::task::cred_euid() as u32;
+    let gid = crate::task::cred_egid() as u32;
+    with_vol(|v| v.symlink_at(target, path, uid, gid)).unwrap_or(Err(FsError::Io))
 }
 
 /// Второе имя того же inode. Каталог — `Perm`, потолок `u16` — `Mlink`.
@@ -1515,6 +1554,91 @@ impl Vol {
         self.write_inode(ino, &inode)
     }
 
+    fn node_kind(&self, path: &str) -> Result<NodeKind, FsError> {
+        if path.is_empty() {
+            return Err(FsError::NoEnt);
+        }
+        let ino = match self.lookup(path) {
+            Ok(ino) => ino,
+            Err(FsError::NoEnt) => return Ok(NodeKind::Missing),
+            Err(e) => return Err(e),
+        };
+        let inode = self.read_inode(ino)?;
+        let typ = get_u16(&inode, 0) & 0xF000;
+        if typ == 0xA000 {
+            let size = inode_bytes(&inode);
+            if size > 4096 {
+                return Err(FsError::Io);
+            }
+            let size = size as usize;
+            let mut buf = vec![0u8; size];
+            if size > 0 {
+                let n = self.read_ino(ino, 0, &mut buf)?;
+                if n != size {
+                    return Err(FsError::Io);
+                }
+            }
+            return Ok(NodeKind::Symlink(buf));
+        }
+        if typ == 0x4000 {
+            Ok(NodeKind::Dir)
+        } else {
+            Ok(NodeKind::Other)
+        }
+    }
+
+    /// `RoFs` до поиска. Короткая цель — в `i_block`, длинная — через
+    /// `write_data`, который не затирает уже выставленный режим.
+    fn symlink_at(&mut self, target: &[u8], path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
+        self.ro()?;
+        if path.is_empty() || path == "/" {
+            return Err(FsError::Inval);
+        }
+        let (dir, name) = split(path)?;
+        if name == "." || name == ".." {
+            return Err(FsError::Inval);
+        }
+        let pino = self.lookup(dir)?;
+        if !self.is_dir_ino(pino)? {
+            return Err(FsError::NotDir);
+        }
+        if self.find_in_dir(pino, name)?.is_some() {
+            return Err(FsError::Exist);
+        }
+        let ino = self.alloc_ino()?;
+        let mut fresh = vec![0u8; 128];
+        put_u16(&mut fresh, 0, 0xA1FF);
+        put_u16(&mut fresh, 2, uid as u16);
+        put_u16(&mut fresh, 24, gid as u16);
+        put_u16(&mut fresh, 120, (uid >> 16) as u16);
+        put_u16(&mut fresh, 122, (gid >> 16) as u16);
+        put_u16(&mut fresh, 26, 1);
+        if target.len() < 60 {
+            put_u32(&mut fresh, 4, target.len() as u32);
+            fresh[40..40 + target.len()].copy_from_slice(target);
+            self.write_inode(ino, &fresh)?;
+            if let Err(e) = self.add_dirent(pino, ino, name, EXT2_FT_SYMLINK) {
+                self.free_ino(ino);
+                return Err(e);
+            }
+        } else {
+            self.write_inode(ino, &fresh)?;
+            if let Err(e) = self.add_dirent(pino, ino, name, EXT2_FT_SYMLINK) {
+                self.free_ino(ino);
+                return Err(e);
+            }
+            if let Err(e) = self.write_data(ino, target) {
+                let _ = self.remove_dirent(pino, name);
+                let mut dead = vec![0u8; 128];
+                put_u32(&mut dead, 20, 1);
+                let _ = self.write_inode(ino, &dead);
+                self.free_ino(ino);
+                return Err(e);
+            }
+        }
+        self.flush()
+    }
+
     fn create_reg(&mut self, path: &str, perm: u16, uid: u32, gid: u32) -> Result<(), FsError> {
         self.ro()?;
         if path.is_empty() || path == "/" {
@@ -1583,15 +1707,7 @@ impl Vol {
         if get_u16(&inode, 26) == u16::MAX {
             return Err(FsError::Mlink);
         }
-        let ft = match get_u16(&inode, 0) & 0xF000 {
-            0x1000 => 5,
-            0x2000 => 3,
-            0x6000 => 4,
-            0x8000 => EXT2_FT_REG,
-            0xA000 => 7,
-            0xC000 => 6,
-            _ => 0,
-        };
+        let ft = dir_file_type(get_u16(&inode, 0));
         self.bump_links(ino, 1)?;
         if let Err(e) = self.add_dirent(pino, ino, name, ft) {
             let _ = self.bump_links(ino, -1);
@@ -1737,7 +1853,8 @@ impl Vol {
             self.bump_links(opino, -1)?;
             self.bump_links(npino, 1)?;
         }
-        let ft = if old_dir { EXT2_FT_DIR } else { EXT2_FT_REG };
+        let mode = get_u16(&self.read_inode(old_ino)?, 0);
+        let ft = dir_file_type(mode);
         self.remove_dirent(opino, oname)?;
         self.add_dirent(npino, old_ino, nname, ft)?;
         self.flush()
@@ -3931,6 +4048,276 @@ mod tests {
         assert_eq!(ro, Err(FsError::RoFs));
         assert_eq!(ro_miss, Err(FsError::RoFs));
         assert_eq!(ro_sz, 4);
+        assert!(!mounted());
+        serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn symlink_is_an_inode_and_walk_follows() {
+        serial_print!("test symlink_is_an_inode_and_walk_follows... ");
+        use crate::fs::{self, FsError};
+
+        let ram_file = fs::write_canon("/sl-file", b"DATA");
+        let ram_link = fs::symlink(b"/sl-file", "/sl-link");
+        let ram_read = fs::readlink("/sl-link");
+        let ram_mode = fs::mode_of("/sl-link");
+        let ram_size = fs::size_of("/sl-link");
+        let ram_follow = fs::walk("/sl-link", true);
+        let ram_nofollow = fs::walk("/sl-link", false);
+        let ram_via = fs::read_canon("/sl-link");
+        let ram_exist = fs::symlink(b"z", "/sl-file");
+        let ram_empty = fs::symlink(b"", "/sl-empty");
+        let ram_empty_read = fs::readlink("/sl-empty");
+        let ram_empty_walk = fs::walk("/sl-empty", true);
+        let ram_empty_mode = fs::mode_of("/sl-empty");
+        let ram_empty_sz = fs::size_of("/sl-empty");
+        let ram_loop = fs::symlink(b"/sl-loop", "/sl-loop");
+        let ram_eloop = fs::walk("/sl-loop", true);
+        let ram_loop_stay = fs::walk("/sl-loop", false);
+        let ram_hard = fs::link("/sl-link", "/sl-hard");
+        let ram_hard_gone = fs::exists("/sl-hard");
+        let ram_plain = fs::walk("/sl-file", true);
+        let ram_notlink = fs::readlink("/sl-file");
+        let ram_miss = fs::readlink("/sl-nope");
+        let ram_dot = fs::symlink(b"t", "/.");
+        let ram_dotdot = fs::symlink(b"t", "/..");
+        let ram_root = fs::symlink(b"t", "/");
+        let ram_mkdir = fs::mkdir("/sl-dir").and_then(|_| fs::mkdir("/sl-dir/sub"));
+        let ram_dot_link = fs::symlink(b".", "/sl-dir/dot");
+        let ram_dot_walk = fs::walk("/sl-dir/dot", true);
+        let ram_rel = fs::symlink(b"../sl-file", "/sl-dir/rel");
+        let ram_rel_walk = fs::walk("/sl-dir/rel", true);
+        let ram_mid = fs::symlink(b"/sl-dir/sub", "/sl-mid");
+        let ram_mid_file = fs::write_canon("/sl-dir/sub/f", b"MID");
+        let ram_mid_walk = fs::walk("/sl-mid/f", false);
+        let ram_mid_bytes = fs::read_canon("/sl-mid/f");
+        let ram_un = fs::unlink("/sl-link");
+        let ram_link_gone = fs::exists("/sl-link");
+        let ram_kept = fs::read_canon("/sl-file");
+        let ram_dang = fs::symlink(b"missing", "/sl-dang");
+        let ram_dang_walk = fs::walk("/sl-dang", true);
+        let ram_dang_read = fs::readlink("/sl-dang");
+        let ram_still = fs::is_symlink("/sl-dang");
+        let ram_creat = fs::create_file("/missing", 0o644);
+        let ram_dang_kept = fs::readlink("/sl-dang");
+        let ram_created = fs::exists("/missing");
+        let mut ram_clean = true;
+        for n in [
+            "/sl-link",
+            "/sl-empty",
+            "/sl-loop",
+            "/sl-dang",
+            "/sl-mid",
+            "/sl-dir/rel",
+            "/sl-dir/dot",
+            "/sl-dir/sub/f",
+            "/sl-file",
+            "/missing",
+            "/sl-hard",
+        ] {
+            if fs::exists(n) && fs::unlink(n).is_err() {
+                ram_clean = false;
+            }
+        }
+        if fs::is_dir("/sl-dir/sub") && fs::rmdir("/sl-dir/sub").is_err() {
+            ram_clean = false;
+        }
+        if fs::is_dir("/sl-dir") && fs::rmdir("/sl-dir").is_err() {
+            ram_clean = false;
+        }
+
+        assert_eq!(mount_memory(tiny_ext2(false)), Ok(()));
+        let ex_short = fs::symlink(b"/a", "/s");
+        let ex_read = fs::readlink("/s");
+        let ex_mode = fs::mode_of("/s");
+        let ex_sz = fs::size_of("/s");
+        let ex_blocks = test_i_blocks("/s");
+        let ex_via = fs::read_canon("/s");
+        let ex_nofollow = fs::walk("/s", false);
+        let ex_is = fs::is_symlink("/s");
+        let ex_ino_s = ino_of("/s");
+        let ex_ino_a = ino_of("/a");
+        let long = alloc::vec![b'L'; 60];
+        let ex_long = fs::symlink(&long, "/long");
+        let ex_long_read = fs::readlink("/long");
+        let ex_long_blocks = test_i_blocks("/long");
+        let ex_long_mode = fs::mode_of("/long");
+        let short59 = alloc::vec![b's'; 59];
+        let ex_59 = fs::symlink(&short59, "/s59");
+        let ex_59_read = fs::readlink("/s59");
+        let ex_59_blocks = test_i_blocks("/s59");
+        let ex_hl = fs::link("/s", "/h");
+        let ex_ino_h = ino_of("/h");
+        let ex_nlink = fs::nlink_of("/s");
+        let ex_hl_read = fs::readlink("/h");
+        let ex_ul = fs::unlink("/s");
+        let ex_h_still = fs::readlink("/h");
+        let ex_a_still = fs::read_canon("/a");
+        let ex_s_gone = fs::exists("/s");
+        let ex_nlink2 = fs::nlink_of("/h");
+        let ex_mkdir = fs::mkdir("/sub");
+        let ex_write = fs::write_canon("/sub/f", b"ZZ");
+        let ex_rel = fs::symlink(b"../a", "/sub/rel");
+        let ex_rel_walk = fs::walk("/sub/rel", true);
+        let ex_rel_bytes = fs::read_canon("/sub/rel");
+        let ex_dirlink = fs::symlink(b"/sub", "/to");
+        let ex_mid = fs::walk("/to/f", false);
+        let ex_mid_bytes = fs::read_canon("/to/f");
+        let ex_un_f = ex_mid.as_ref().map(|p| fs::unlink(p)).unwrap_or(Err(FsError::Io));
+        let ex_f_gone = fs::exists("/sub/f");
+        let ex_to_still = fs::readlink("/to");
+        let ex_dang = fs::symlink(b"nope", "/dang");
+        let ex_dang_w = fs::walk("/dang", true);
+        let ex_dang_mode = fs::mode_of("/dang");
+        let ex_creat = fs::create_file("/nope", 0o644);
+        let ex_dang_kept = fs::readlink("/dang");
+        let ex_nope = fs::exists("/nope");
+        let ex_dang_link = fs::is_symlink("/dang");
+        let ex_cyc = fs::symlink(b"/cyc", "/cyc");
+        let ex_cyc_w = fs::walk("/cyc", true);
+        let ex_exist = fs::symlink(b"z", "/a");
+        let ex_exist_link = fs::symlink(b"z", "/h");
+        let ex_dot = fs::symlink(b".", "/sub/dot");
+        let ex_dot_w = fs::walk("/sub/dot", true);
+        let ex_notdir = fs::symlink(b"z", "/a/x");
+        let ex_chmod = fs::chmod("/h", 0o707);
+        let ex_mode_a = fs::mode_of("/a");
+        let ex_mode_h = fs::mode_of("/h");
+        let ex_tr = fs::truncate("/h", 1);
+        let ex_sz_a = fs::size_of("/a");
+        let ex_link_sz = fs::size_of("/h");
+        let ex_link_txt = fs::readlink("/h");
+        let ex_ren = fs::rename("/h", "/renamed");
+        let ex_ren_read = fs::readlink("/renamed");
+        let ex_h_gone = fs::exists("/h");
+        let ex_ren_mode = fs::mode_of("/renamed");
+        let ex_empty = fs::symlink(b"", "/empty");
+        let ex_empty_r = fs::readlink("/empty");
+        let ex_empty_w = fs::walk("/empty", true);
+        let ex_inval = fs::symlink(b"t", "/");
+        let ex_plain = fs::walk("/a", true);
+        unmount_memory();
+
+        assert_eq!(mount_memory(tiny_ext2(true)), Ok(()));
+        let ro = fs::symlink(b"/a", "/no-such-sym");
+        let ro_read = fs::readlink("/a");
+        unmount_memory();
+
+        assert_eq!(ram_file, Ok(4));
+        assert!(ram_link.is_ok());
+        assert_eq!(ram_read.as_deref(), Ok(&b"/sl-file"[..]));
+        assert_eq!(ram_mode, Some(0xA1FFu32));
+        assert_eq!(ram_size, 8);
+        assert_eq!(ram_follow.as_deref(), Ok("/sl-file"));
+        assert_eq!(ram_nofollow.as_deref(), Ok("/sl-link"));
+        assert_eq!(ram_via.as_deref(), Some(&b"DATA"[..]));
+        assert_eq!(ram_exist, Err(FsError::Exist));
+        assert!(ram_empty.is_ok());
+        assert_eq!(ram_empty_read.as_deref(), Ok(&b""[..]));
+        assert_eq!(ram_empty_walk, Err(FsError::NoEnt));
+        assert_eq!(ram_empty_mode, Some(0xA1FFu32));
+        assert_eq!(ram_empty_sz, 0);
+        assert!(ram_loop.is_ok());
+        assert_eq!(ram_eloop, Err(FsError::Loop));
+        assert_eq!(ram_loop_stay.as_deref(), Ok("/sl-loop"));
+        assert_eq!(ram_hard, Err(FsError::NotSup));
+        assert!(!ram_hard_gone);
+        assert_eq!(ram_plain.as_deref(), Ok("/sl-file"));
+        assert_eq!(ram_notlink, Err(FsError::Inval));
+        assert_eq!(ram_miss, Err(FsError::NoEnt));
+        assert_eq!(ram_dot, Err(FsError::Inval));
+        assert_eq!(ram_dotdot, Err(FsError::Inval));
+        assert_eq!(ram_root, Err(FsError::Inval));
+        assert!(ram_mkdir.is_ok());
+        assert!(ram_dot_link.is_ok());
+        assert_eq!(ram_dot_walk.as_deref(), Ok("/sl-dir"));
+        assert!(ram_rel.is_ok());
+        assert_eq!(ram_rel_walk.as_deref(), Ok("/sl-file"));
+        assert!(ram_mid.is_ok());
+        assert_eq!(ram_mid_file, Ok(3));
+        assert_eq!(ram_mid_walk.as_deref(), Ok("/sl-dir/sub/f"));
+        assert_eq!(ram_mid_bytes.as_deref(), Some(&b"MID"[..]));
+        assert!(ram_un.is_ok());
+        assert!(!ram_link_gone);
+        assert_eq!(ram_kept.as_deref(), Some(&b"DATA"[..]));
+        assert!(ram_dang.is_ok());
+        assert_eq!(ram_dang_walk.as_deref(), Ok("/missing"));
+        assert_eq!(ram_dang_read.as_deref(), Ok(&b"missing"[..]));
+        assert!(ram_still);
+        assert!(ram_creat.is_ok());
+        assert_eq!(ram_dang_kept.as_deref(), Ok(&b"missing"[..]));
+        assert!(ram_created);
+        assert!(ram_clean);
+
+        assert!(ex_short.is_ok());
+        assert_eq!(ex_read.as_deref(), Ok(&b"/a"[..]));
+        assert_eq!(ex_mode, Some(0xA1FFu32));
+        assert_eq!(ex_sz, 2);
+        assert_eq!(ex_blocks, Some(0));
+        assert_eq!(ex_via.as_deref(), Some(&b"data"[..]));
+        assert_eq!(ex_nofollow.as_deref(), Ok("/s"));
+        assert!(ex_is);
+        assert!(ex_ino_s.is_some());
+        assert_ne!(ex_ino_s, ex_ino_a);
+        assert!(ex_long.is_ok());
+        assert_eq!(ex_long_read.as_deref(), Ok(long.as_slice()));
+        assert_eq!(ex_long_blocks, Some(2));
+        assert_eq!(ex_long_mode, Some(0xA1FFu32));
+        assert!(ex_59.is_ok());
+        assert_eq!(ex_59_read.as_deref(), Ok(short59.as_slice()));
+        assert_eq!(ex_59_blocks, Some(0));
+        assert!(ex_hl.is_ok());
+        assert_eq!(ex_ino_h, ex_ino_s);
+        assert_eq!(ex_nlink, 2);
+        assert_eq!(ex_hl_read.as_deref(), Ok(&b"/a"[..]));
+        assert!(ex_ul.is_ok());
+        assert_eq!(ex_h_still.as_deref(), Ok(&b"/a"[..]));
+        assert_eq!(ex_a_still.as_deref(), Some(&b"data"[..]));
+        assert!(!ex_s_gone);
+        assert_eq!(ex_nlink2, 1);
+        assert!(ex_mkdir.is_ok());
+        assert_eq!(ex_write, Ok(2));
+        assert!(ex_rel.is_ok());
+        assert_eq!(ex_rel_walk.as_deref(), Ok("/a"));
+        assert_eq!(ex_rel_bytes.as_deref(), Some(&b"data"[..]));
+        assert!(ex_dirlink.is_ok());
+        assert_eq!(ex_mid.as_deref(), Ok("/sub/f"));
+        assert_eq!(ex_mid_bytes.as_deref(), Some(&b"ZZ"[..]));
+        assert!(ex_un_f.is_ok());
+        assert!(!ex_f_gone);
+        assert_eq!(ex_to_still.as_deref(), Ok(&b"/sub"[..]));
+        assert!(ex_dang.is_ok());
+        assert_eq!(ex_dang_w.as_deref(), Ok("/nope"));
+        assert_eq!(ex_dang_mode, Some(0xA1FFu32));
+        assert!(ex_creat.is_ok());
+        assert_eq!(ex_dang_kept.as_deref(), Ok(&b"nope"[..]));
+        assert!(ex_nope);
+        assert!(ex_dang_link);
+        assert!(ex_cyc.is_ok());
+        assert_eq!(ex_cyc_w, Err(FsError::Loop));
+        assert_eq!(ex_exist, Err(FsError::Exist));
+        assert_eq!(ex_exist_link, Err(FsError::Exist));
+        assert!(ex_dot.is_ok());
+        assert_eq!(ex_dot_w.as_deref(), Ok("/sub"));
+        assert_eq!(ex_notdir, Err(FsError::NotDir));
+        assert!(ex_chmod.is_ok());
+        assert_eq!(ex_mode_a, Some(0x81C7u32));
+        assert_eq!(ex_mode_h, Some(0xA1FFu32));
+        assert!(ex_tr.is_ok());
+        assert_eq!(ex_sz_a, 1);
+        assert_eq!(ex_link_sz, 2);
+        assert_eq!(ex_link_txt.as_deref(), Ok(&b"/a"[..]));
+        assert!(ex_ren.is_ok());
+        assert_eq!(ex_ren_read.as_deref(), Ok(&b"/a"[..]));
+        assert!(!ex_h_gone);
+        assert_eq!(ex_ren_mode, Some(0xA1FFu32));
+        assert!(ex_empty.is_ok());
+        assert_eq!(ex_empty_r.as_deref(), Ok(&b""[..]));
+        assert_eq!(ex_empty_w, Err(FsError::NoEnt));
+        assert_eq!(ex_inval, Err(FsError::Inval));
+        assert_eq!(ex_plain.as_deref(), Ok("/a"));
+        assert_eq!(ro, Err(FsError::RoFs));
+        assert_eq!(ro_read, Err(FsError::Inval));
         assert!(!mounted());
         serial_println!("[ok]");
     }

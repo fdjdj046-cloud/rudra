@@ -3670,17 +3670,24 @@ fn alloc_slot(tasks: &mut [Option<Task>; MAX_TASKS]) -> Option<usize> {
 /// Создать задачу из ELF-файла в ramdisk'е (путь, напр. "/bin/hello.elf").
 /// Возвращает tid или u64::MAX.
 pub fn spawn_path(name: &str) -> u64 {
-    let Some(elf) = crate::fs::read_canon(name) else {
+    let name = match crate::fs::walk(name, true) {
+        Ok(p) => p,
+        Err(_) => {
+            serial_println!("[task] spawn_path: no such file: {}", name);
+            return u64::MAX;
+        }
+    };
+    let Some(elf) = crate::fs::read_canon(&name) else {
         serial_println!("[task] spawn_path: no such file: {}", name);
         return u64::MAX;
     };
-    let argv = alloc::vec![String::from(name)];
+    let argv = alloc::vec![name.clone()];
     x86_64::instructions::interrupts::without_interrupts(|| {
         let slot = with_tasks(|tasks| alloc_slot(tasks));
         let Some(slot) = slot else {
             return u64::MAX;
         };
-        let built = crate::memory::with_frame_allocator(|fa| build_task(&elf, &argv, &[], name, fa));
+        let built = crate::memory::with_frame_allocator(|fa| build_task(&elf, &argv, &[], &name, fa));
         match built {
             Ok(t) => {
                 let old = with_tasks(|tasks| {
@@ -5142,7 +5149,7 @@ pub fn sys_clone(
 /// как u64) или 0; при 0 фрейм syscall уже переписан под новый образ —
 /// возврата в старый код не происходит.
 pub fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, frame: *mut u64) -> u64 {
-    use crate::linux::{E2BIG, EFAULT, EIO, ENOENT, ENOEXEC};
+    use crate::linux::{E2BIG, EFAULT, EIO, ELOOP, ENOENT, ENOEXEC, ENOTDIR};
 
     // 1) Скопировать argv/envp в kernel до размонтирования старого АП.
     let argv = match copy_ptr_array(argv_ptr, 32) {
@@ -5164,6 +5171,14 @@ pub fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, frame: *mut u64) 
     let canon = match crate::fs::resolve(&cwd, &path) {
         Some(c) => c,
         None => return E2BIG,
+    };
+    let canon = match crate::fs::walk(&canon, true) {
+        Ok(c) => c,
+        Err(crate::fs::FsError::Loop) => return ELOOP,
+        Err(crate::fs::FsError::NotDir) => return ENOTDIR,
+        Err(crate::fs::FsError::NameTooLong) => return E2BIG,
+        Err(crate::fs::FsError::NoEnt) => return ENOENT,
+        Err(_) => return EIO,
     };
     let elf = match crate::fs::read_canon(&canon) {
         Some(e) => e,

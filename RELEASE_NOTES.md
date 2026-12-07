@@ -129,7 +129,7 @@ GitHub Actions после тестов ядра собирает образ и �
 | 79, 80 | getcwd, chdir |
 | 82, 83, 84, 87 | rename, mkdir, rmdir, unlink |
 | 86 | link: жёсткая ссылка ext2, один inode. Каталог — `EPERM`, счётчик 65535 — `EMLINK`, ext4 — `EROFS`, ramdisk — `EOPNOTSUPP` |
-| 88, 89 | symlink пишет цель как содержимое; readlink его читает |
+| 88, 89 | symlink создаёт ссылку: короткая цель в inode, длинная в блоках. readlink читает цель и не идёт по ней. Промежуточный компонент разворачивается; stat, open, truncate, chmod, chdir и execve идут и по последнему. Цикл — `ELOOP`. Висячая ссылка на stat/open — `ENOENT`. `O_NOFOLLOW` на ссылку — `ELOOP`. `O_CREAT` создаёт цель, не имя ссылки. ext4 — `EROFS` |
 | 90, 91, 95 | chmod/fchmod пишут биты 07777; umask срезает mkdir и новые файлы |
 | 96, 228, 100 | gettimeofday, clock_gettime, times — время работы, не стена |
 | 97, 302 | rlimit: без лимита |

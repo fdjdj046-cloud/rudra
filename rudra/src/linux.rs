@@ -50,7 +50,10 @@
 //! отрицательная длина — `EINVAL`, не файл для записи у `ftruncate` —
 //! `EINVAL`. Дыра ext2 читается нулями. Грязный образ fd укорачивается
 //! или дополняется нулями, чтобы `close` не вернул старый хвост.
-//! `symlink` пишет цель как содержимое файла.
+//! `symlink` создаёт inode ссылки. Короткая цель лежит в `i_block`, длинная —
+//! в блоках. `readlink` цель читает и по ссылке не идёт. Промежуточный
+//! компонент пути разворачивается всегда; последний — у `stat`, `open`,
+//! `truncate`, `chmod`, `chdir` и `execve`. Цикл из 40 переходов — `ELOOP`.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -487,7 +490,16 @@ fn fs_err(e: crate::fs::FsError) -> u64 {
         NotSup => EOPNOTSUPP,
         Mlink => EMLINK,
         FBig => EFBIG,
+        Loop => ELOOP,
+        NameTooLong => ENAMETOOLONG,
     }
+}
+
+fn walked(path: &str, follow_last: bool) -> Result<String, u64> {
+    let Some(canon) = task_resolve(path) else {
+        return Err(ENAMETOOLONG);
+    };
+    crate::fs::walk(&canon, follow_last).map_err(fs_err)
 }
 
 // ---- stat ----
@@ -530,6 +542,23 @@ fn write_stat(buf: u64, size: u64, mode: u32, nlink: u64, uid: u32, gid: u32) ->
 }
 
 /// (size, mode, nlink, uid, gid). Владелец — из inode ext2, у остальных root.
+fn sys_stat_path(path_ptr: u64, buf: u64, follow_last: bool) -> u64 {
+    let Some(path) = task::copy_user_cstr(path_ptr, 256) else { return EFAULT };
+    let canon = match walked(&path, follow_last) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match stat_of(&canon) {
+        Some((sz, mode, nlink, uid, gid)) => {
+            if !write_stat(buf, sz, mode, nlink, uid, gid) {
+                return EFAULT;
+            }
+            0
+        }
+        None => ENOENT,
+    }
+}
+
 fn stat_of(path: &str) -> Option<(u64, u32, u64, u32, u32)> {
     let mode = crate::fs::mode_of(path)?;
     let (uid, gid) = crate::fs::owner_of(path).unwrap_or((0, 0));
@@ -601,20 +630,8 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         1 => sys_write(a1, a2, a3),
         2 => sys_openat(AT_FDCWD, a1, a2, a3), // open(path, flags, mode)
         3 => sys_close(a1),
-        4 | 6 => {
-            // stat / lstat (симлинки не различаем — лежат как файлы)
-            let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
-            match stat_of(&canon) {
-                Some((sz, mode, nlink, uid, gid)) => {
-                    if !write_stat(a2, sz, mode, nlink, uid, gid) {
-                        return EFAULT;
-                    }
-                    0
-                }
-                None => ENOENT,
-            }
-        }
+        4 => sys_stat_path(a1, a2, true),
+        6 => sys_stat_path(a1, a2, false),
         5 => sys_fstat(a1, a2),
         7 => sys_poll(a1, a2, a3),
         213 => {
@@ -645,9 +662,12 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         19 => sys_rwv(a1, a2, a3, false),
         20 => sys_rwv(a1, a2, a3, true),
         21 | 439 => {
-            // access / faccessat2
+            // access / faccessat2. Последняя ссылка разворачивается.
             let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+            let canon = match walked(&path, true) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
             match stat_of(&canon) {
                 Some(_) => 0,
                 None => ENOENT,
@@ -725,9 +745,12 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
             (bytes.len() + 1) as u64
         }
         80 => {
-            // chdir
+            // chdir. Ссылка на каталог разворачивается.
             let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+            let canon = match walked(&path, true) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
             if crate::fs::is_dir(&canon) {
                 task::set_cwd(canon);
                 0
@@ -741,8 +764,13 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
             // rename
             let Some(old) = task::copy_user_cstr(a1, 256) else { return EFAULT };
             let Some(new) = task::copy_user_cstr(a2, 256) else { return EFAULT };
-            let (Some(o), Some(n)) = (task_resolve(&old), task_resolve(&new)) else {
-                return ENAMETOOLONG;
+            let o = match walked(&old, false) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let n = match walked(&new, false) {
+                Ok(c) => c,
+                Err(e) => return e,
             };
             match crate::fs::rename(&o, &n) {
                 Ok(()) => 0,
@@ -752,7 +780,10 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         83 => {
             // mkdir
             let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+            let canon = match walked(&path, false) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
             let perm = ((a2 as u32) & 0o777) & !task::current_umask();
             match crate::fs::mkdir_mode(&canon, perm as u16) {
                 Ok(()) => 0,
@@ -762,7 +793,10 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         84 => {
             // rmdir
             let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+            let canon = match walked(&path, false) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
             match crate::fs::rmdir(&canon) {
                 Ok(()) => 0,
                 Err(e) => fs_err(e),
@@ -776,8 +810,13 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
             // link: второе имя того же inode, не копия байтов.
             let Some(old) = task::copy_user_cstr(a1, 256) else { return EFAULT };
             let Some(new) = task::copy_user_cstr(a2, 256) else { return EFAULT };
-            let (Some(o), Some(n)) = (task_resolve(&old), task_resolve(&new)) else {
-                return ENAMETOOLONG;
+            let o = match walked(&old, false) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let n = match walked(&new, false) {
+                Ok(c) => c,
+                Err(e) => return e,
             };
             match crate::fs::link(&o, &n) {
                 Ok(()) => 0,
@@ -787,35 +826,44 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         87 => {
             // unlink
             let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+            let canon = match walked(&path, false) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
             match crate::fs::unlink(&canon) {
                 Ok(()) => 0,
                 Err(e) => fs_err(e),
             }
         }
         88 => {
-            // symlink(target, linkpath): цель хранится как контент
+            // symlink(target, linkpath). Новое имя не разворачивается.
             let Some(target) = task::copy_user_cstr(a1, 256) else { return EFAULT };
             let Some(path) = task::copy_user_cstr(a2, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
-            match crate::fs::write_canon(&canon, target.as_bytes()) {
-                Ok(_) => 0,
+            let canon = match walked(&path, false) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            match crate::fs::symlink(target.as_bytes(), &canon) {
+                Ok(()) => 0,
                 Err(e) => fs_err(e),
             }
         }
         89 => {
-            // readlink: читаем контент
+            // readlink не идёт по последней ссылке.
             let Some(path) = task::copy_user_cstr(a1, 256) else { return EFAULT };
-            let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
-            match crate::fs::read_canon(&canon) {
-                Some(data) => {
+            let canon = match walked(&path, false) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            match crate::fs::readlink(&canon) {
+                Ok(data) => {
                     let n = data.len().min(a3 as usize);
                     if n > 0 && !u_write(a2, &data[..n]) {
                         return EFAULT;
                     }
                     n as u64
                 }
-                None => EINVAL,
+                Err(e) => fs_err(e),
             }
         }
         90 => sys_chmod(a1, a2),
@@ -2172,7 +2220,10 @@ fn sys_truncate(path_ptr: u64, len: u64) -> u64 {
         return EINVAL;
     }
     let Some(path) = task::copy_user_cstr(path_ptr, 256) else { return EFAULT };
-    let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+    let canon = match walked(&path, true) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     commit_truncate(&canon, len)
 }
 
@@ -2370,7 +2421,10 @@ pub fn close_on_exec() {
 
 fn sys_chmod(path_ptr: u64, mode: u64) -> u64 {
     let Some(path) = task::copy_user_cstr(path_ptr, 256) else { return EFAULT };
-    let Some(canon) = task_resolve(&path) else { return ENAMETOOLONG };
+    let canon = match walked(&path, true) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     // Биты пишутся и читаются через stat. Проверки доступа по ним нет.
     match crate::fs::chmod(&canon, (mode as u32 & 0o7777) as u16) {
         Ok(()) => 0,
@@ -2401,6 +2455,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> u64 {
     const O_APPEND: u64 = 0x400;
     const O_NONBLOCK: u64 = 0x800;
     const O_DIRECTORY: u64 = 0x10000;
+    const O_NOFOLLOW: u64 = 0x20000;
     const O_CLOEXEC: u64 = 0x80000;
 
     let Some(path) = task::copy_user_cstr(path_ptr, 256) else { return EFAULT };
@@ -2435,6 +2490,14 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, mode: u64) -> u64 {
             None => return ENAMETOOLONG,
         }
     };
+    let follow_last = flags & O_NOFOLLOW == 0;
+    let canon = match crate::fs::walk(&canon, follow_last) {
+        Ok(p) => p,
+        Err(e) => return fs_err(e),
+    };
+    if !follow_last && crate::fs::is_symlink(&canon) {
+        return ELOOP;
+    }
 
     let accmode = flags & O_ACCMODE;
     let cloexec = flags & O_CLOEXEC != 0;
@@ -2529,6 +2592,7 @@ fn sys_fstat(fd: u64, buf: u64) -> u64 {
 }
 
 fn sys_newfstatat(dirfd: u64, path_ptr: u64, buf: u64, flags: u64) -> u64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     const AT_EMPTY_PATH: u64 = 0x1000;
     let empty = match task::copy_user_cstr(path_ptr, 256) {
         Some(p) => p.is_empty(),
@@ -2561,6 +2625,10 @@ fn sys_newfstatat(dirfd: u64, path_ptr: u64, buf: u64, flags: u64) -> u64 {
             None => return ENAMETOOLONG,
         }
     };
+    let canon = match crate::fs::walk(&canon, flags & AT_SYMLINK_NOFOLLOW == 0) {
+        Ok(p) => p,
+        Err(e) => return fs_err(e),
+    };
     match stat_of(&canon) {
         Some((sz, mode, nlink, uid, gid)) => {
             if !write_stat(buf, sz, mode, nlink, uid, gid) {
@@ -2572,7 +2640,7 @@ fn sys_newfstatat(dirfd: u64, path_ptr: u64, buf: u64, flags: u64) -> u64 {
     }
 }
 
-fn sys_statx(dirfd: u64, path_ptr: u64, _flags: u64, _mask: u64, buf: u64) -> u64 {
+fn sys_statx(dirfd: u64, path_ptr: u64, flags: u64, _mask: u64, buf: u64) -> u64 {
     if buf == 0 {
         return EFAULT;
     }
@@ -2589,6 +2657,11 @@ fn sys_statx(dirfd: u64, path_ptr: u64, _flags: u64, _mask: u64, buf: u64) -> u6
                     Some(c) => c,
                     None => return ENAMETOOLONG,
                 }
+            };
+            const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+            let canon = match crate::fs::walk(&canon, flags & AT_SYMLINK_NOFOLLOW == 0) {
+                Ok(p) => p,
+                Err(e) => return fs_err(e),
             };
             stat_of(&canon)
         }
@@ -3144,7 +3217,11 @@ fn sys_getdents64(fd: u64, buf: u64, len: u64) -> u64 {
                 } else {
                     format!("{}/{}", prefix, name)
                 };
-                let d_type = if crate::fs::is_dir(&full) { 4u8 } else { 8u8 }; // DT_DIR / DT_REG
+                let d_type = match crate::fs::mode_of(&full).unwrap_or(0) & S_IFMT {
+                    S_IFDIR => 4u8,
+                    S_IFLNK => 10u8,
+                    _ => 8u8,
+                };
                 let mut ent = [0u8; 288];
                 ent[0..8].copy_from_slice(&fake_ino(&full).to_le_bytes());
                 ent[8..16].copy_from_slice(&((i as u64) + 1).to_le_bytes());
