@@ -128,7 +128,7 @@ GitHub Actions после тестов ядра собирает образ и �
 | 78, 217 | getdents64 |
 | 79, 80 | getcwd, chdir |
 | 82, 83, 84, 87 | rename, mkdir, rmdir, unlink |
-| 86 | link: **копия байтов**, не жёсткая ссылка |
+| 86 | link: жёсткая ссылка ext2, один inode. Каталог — `EPERM`, счётчик 65535 — `EMLINK`, ext4 — `EROFS`, ramdisk — `EOPNOTSUPP` |
 | 88, 89 | symlink пишет цель как содержимое; readlink его читает |
 | 90, 91, 95 | chmod/fchmod пишут биты 07777; umask срезает mkdir и новые файлы |
 | 96, 228, 100 | gettimeofday, clock_gettime, times — время работы, не стена |

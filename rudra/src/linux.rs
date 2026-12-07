@@ -44,7 +44,9 @@
 //! `EINVAL`. Молчание IPI — `EAGAIN`, не успех.
 //! `futex WAIT/WAKE` будит ждущих.
 //! `sched_setaffinity` хранит маску целиком. x2APIC есть.
-//! `link` копирует байты, `symlink` пишет цель как содержимое файла.
+//! `link` на ext2 — второе имя того же inode. Каталог — `EPERM`,
+//! счётчик 65535 — `EMLINK`, ext4 — `EROFS`, ramdisk — `EOPNOTSUPP`.
+//! `symlink` пишет цель как содержимое файла.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -72,7 +74,7 @@ errno! {
     ERANGE = 34, ENOSYS = 38, ENOTEMPTY = 39, ELOOP = 40, EWOULDBLOCK = 11,
     E2BIG = 7, ENOEXEC = 8, EAGAIN = 11, EDESTADDRREQ = 89, EMSGSIZE = 90,
     ENOPROTOOPT = 92, EPROTONOSUPPORT = 93, EAFNOSUPPORT = 97, EADDRINUSE = 98,
-    EADDRNOTAVAIL = 99, ENETDOWN = 100,
+    EADDRNOTAVAIL = 99, ENETDOWN = 100, EOPNOTSUPP = 95,
 }
 
 /// Больше этого за один read/write не копируем: иначе длина из syscall
@@ -477,6 +479,8 @@ fn fs_err(e: crate::fs::FsError) -> u64 {
         Perm => EPERM,
         Io => EIO,
         RoFs => EROFS,
+        NotSup => EOPNOTSUPP,
+        Mlink => EMLINK,
     }
 }
 
@@ -786,26 +790,15 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
             sys_openat(AT_FDCWD, a1, 0x1 | 0x40 | 0x200, a2)
         }
         86 => {
-            // link: копия содержимого
+            // link: второе имя того же inode, не копия байтов.
             let Some(old) = task::copy_user_cstr(a1, 256) else { return EFAULT };
             let Some(new) = task::copy_user_cstr(a2, 256) else { return EFAULT };
             let (Some(o), Some(n)) = (task_resolve(&old), task_resolve(&new)) else {
                 return ENAMETOOLONG;
             };
-            if crate::fs::is_dir(&o) {
-                return EPERM;
-            }
-            match crate::fs::read_canon(&o) {
-                Some(data) => match crate::fs::write_canon(&n, &data) {
-                    Ok(_) => {
-                        if let Some(m) = crate::fs::mode_of(&o) {
-                            let _ = crate::fs::chmod(&n, (m as u16) & 0o7777);
-                        }
-                        0
-                    }
-                    Err(e) => fs_err(e),
-                },
-                None => ENOENT,
+            match crate::fs::link(&o, &n) {
+                Ok(()) => 0,
+                Err(e) => fs_err(e),
             }
         }
         87 => {
@@ -1065,7 +1058,6 @@ fn sock_kind(fd: u64) -> Result<SockKind, u64> {
 }
 
 const ENOTSOCK: u64 = (-(88i64)) as u64;
-const EOPNOTSUPP: u64 = (-(95i64)) as u64;
 
 fn read_sockaddr_in(ptr: u64, len: u64) -> Result<(u32, u16), u64> {
     if len < 16 {

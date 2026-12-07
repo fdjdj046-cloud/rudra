@@ -13,7 +13,9 @@
 //! (меньше 60 байт и без блоков) лежит в `i_block`. `metadata_csum` проверяется
 //! crc32c (суперблок, дескриптор группы, inode, блок каталога, блок extent).
 //! Старый `gdt_csum` без `metadata_csum` проверяет дескриптор группы crc16.
-//! Запись такого тома — `EROFS`. Журнал с `RECOVER` проигрывается в память
+//! Запись такого тома — `EROFS`. `link` добавляет имя к тому же inode и
+//! увеличивает `i_links_count`; каталог — `EPERM`, счётчик 65535 — `EMLINK`.
+//! Журнал с `RECOVER` проигрывается в память
 //! и диск не меняет: суперблок jbd2 v2, revoke, 64bit и csum v3. `s_start == 0`
 //! значит, что журнал чистый. Иной журнал отвергает монтирование. `RFS2`
 //! остаётся recovery, если суперблок не подошёл.
@@ -291,6 +293,17 @@ pub fn rmdir(path: &str) -> Result<(), FsError> {
 
 pub fn unlink(path: &str) -> Result<(), FsError> {
     with_vol(|v| v.unlink_at(path)).unwrap_or(Err(FsError::Io))
+}
+
+/// Номер inode. Нет тома или пути — `None`. Кэш страниц по нему сбрасывает
+/// все имена жёсткой ссылки.
+pub fn ino_of(path: &str) -> Option<u32> {
+    with_vol(|v| v.lookup(path).ok()).flatten()
+}
+
+/// Второе имя того же inode. Каталог — `Perm`, потолок `u16` — `Mlink`.
+pub fn link(old: &str, new: &str) -> Result<(), FsError> {
+    with_vol(|v| v.link_at(old, new)).unwrap_or(Err(FsError::Io))
 }
 
 pub fn rename(old: &str, new: &str) -> Result<(), FsError> {
@@ -1366,6 +1379,49 @@ impl Vol {
         self.write_inode(ino, &inode)
     }
 
+    /// Счётчик растёт до записи каталога. Иначе лишнее имя при неудачном
+    /// `bump` пережило бы `unlink` другого имени и освободило inode рано.
+    fn link_at(&mut self, old: &str, new: &str) -> Result<(), FsError> {
+        self.ro()?;
+        if old.is_empty() || new.is_empty() || new == "/" {
+            return Err(FsError::Inval);
+        }
+        let (dir, name) = split(new)?;
+        if name == "." || name == ".." {
+            return Err(FsError::Inval);
+        }
+        let ino = self.lookup(old)?;
+        if self.is_dir_ino(ino)? {
+            return Err(FsError::Perm);
+        }
+        let pino = self.lookup(dir)?;
+        if !self.is_dir_ino(pino)? {
+            return Err(FsError::NotDir);
+        }
+        if self.find_in_dir(pino, name)?.is_some() {
+            return Err(FsError::Exist);
+        }
+        let inode = self.read_inode(ino)?;
+        if get_u16(&inode, 26) == u16::MAX {
+            return Err(FsError::Mlink);
+        }
+        let ft = match get_u16(&inode, 0) & 0xF000 {
+            0x1000 => 5,
+            0x2000 => 3,
+            0x6000 => 4,
+            0x8000 => EXT2_FT_REG,
+            0xA000 => 7,
+            0xC000 => 6,
+            _ => 0,
+        };
+        self.bump_links(ino, 1)?;
+        if let Err(e) = self.add_dirent(pino, ino, name, ft) {
+            let _ = self.bump_links(ino, -1);
+            return Err(e);
+        }
+        self.flush()
+    }
+
     fn unlink_at(&mut self, path: &str) -> Result<(), FsError> {
         self.ro()?;
         if path == "/" {
@@ -1532,9 +1588,77 @@ fn split(path: &str) -> Result<(&str, &str), FsError> {
     Ok((parent(path), name))
 }
 
+#[cfg(test)]
+static MEMDISK: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn mem_read(byte: u64, buf: &mut [u8]) -> Option<Result<(), FsError>> {
+    let disk = MEMDISK.lock();
+    let img = disk.as_ref()?;
+    let start = byte as usize;
+    let end = start.saturating_add(buf.len());
+    if end > img.len() {
+        return Some(Err(FsError::Io));
+    }
+    buf.copy_from_slice(&img[start..end]);
+    Some(Ok(()))
+}
+
+#[cfg(not(test))]
+fn mem_read(_byte: u64, _buf: &mut [u8]) -> Option<Result<(), FsError>> {
+    None
+}
+
+#[cfg(test)]
+fn mem_write(byte: u64, data: &[u8]) -> Option<Result<(), FsError>> {
+    let mut disk = MEMDISK.lock();
+    let img = disk.as_mut()?;
+    let start = byte as usize;
+    let end = start.saturating_add(data.len());
+    if end > img.len() {
+        return Some(Err(FsError::Io));
+    }
+    img[start..end].copy_from_slice(data);
+    Some(Ok(()))
+}
+
+#[cfg(not(test))]
+fn mem_write(_byte: u64, _data: &[u8]) -> Option<Result<(), FsError>> {
+    None
+}
+
+/// Подменить блочное устройство образом в памяти. Живой том не трогает.
+#[cfg(test)]
+pub(crate) fn mount_memory(image: Vec<u8>) -> Result<(), &'static str> {
+    if mounted() {
+        return Err("already mounted");
+    }
+    let bytes = image.len() as u64;
+    *MEMDISK.lock() = Some(image);
+    match Vol::open(0, bytes) {
+        Ok(vol) => {
+            *EXT2.lock() = Some(vol);
+            Ok(())
+        }
+        Err(e) => {
+            *MEMDISK.lock() = None;
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn unmount_memory() {
+    *EXT2.lock() = None;
+    *MEMDISK.lock() = None;
+}
+
 fn read_abs(byte: u64, buf: &mut [u8]) -> Result<(), FsError> {
     if buf.is_empty() {
         return Ok(());
+    }
+    if let Some(done) = mem_read(byte, buf) {
+        return done;
     }
     let start = byte & !511;
     let skip = (byte - start) as usize;
@@ -1549,6 +1673,9 @@ fn read_abs(byte: u64, buf: &mut [u8]) -> Result<(), FsError> {
 fn write_abs(byte: u64, data: &[u8]) -> Result<(), FsError> {
     if data.is_empty() {
         return Ok(());
+    }
+    if let Some(done) = mem_write(byte, data) {
+        return done;
     }
     if byte % 512 == 0 && data.len() % 512 == 0 {
         return crate::block::write_blocks(byte / 512, data).map_err(|_| FsError::Io);
@@ -3261,6 +3388,171 @@ mod tests {
         assert!(gd_crc16_ok(uuid, 1, &wide));
         wide[40] ^= 1;
         assert!(!gd_crc16_ok(uuid, 1, &wide));
+        serial_println!("[ok]");
+    }
+
+    fn put_inode(img: &mut [u8], ino: u32, mode: u16, size: u32, links: u16, block: u32) {
+        const BLOCK: usize = 1024;
+        const TABLE: usize = 5;
+        let index = (ino - 1) as usize;
+        let per = BLOCK / 128;
+        let at = (TABLE + index / per) * BLOCK + (index % per) * 128;
+        put_u16(img, at, mode);
+        put_u32(img, at + 4, size);
+        put_u16(img, at + 26, links);
+        if block != 0 {
+            put_u32(img, at + 28, 2);
+            put_u32(img, at + 40, block);
+        }
+    }
+
+    /// Одна группа, блок 1024, FILETYPE. `extents` делает том только для чтения.
+    fn tiny_ext2(extents: bool) -> Vec<u8> {
+        const BLOCK: usize = 1024;
+        const BLOCKS: usize = 64;
+        let mut img = alloc::vec![0u8; BLOCK * BLOCKS];
+        put_u32(&mut img, 1024, 32);
+        put_u32(&mut img, 1024 + 4, BLOCKS as u32);
+        put_u32(&mut img, 1024 + 20, 1);
+        put_u32(&mut img, 1024 + 32, 8192);
+        put_u32(&mut img, 1024 + 40, 32);
+        put_u16(&mut img, 1024 + 56, 0xEF53);
+        put_u32(&mut img, 1024 + 76, 1);
+        put_u32(&mut img, 1024 + 84, 11);
+        put_u16(&mut img, 1024 + 88, 128);
+        let incompat = if extents { FILETYPE | 0x40 } else { FILETYPE };
+        put_u32(&mut img, 1024 + 96, incompat);
+        put_u32(&mut img, 2048, 3);
+        put_u32(&mut img, 2048 + 4, 4);
+        put_u32(&mut img, 2048 + 8, 5);
+        for b in 0..12 {
+            set_bit(&mut img[3 * BLOCK..4 * BLOCK], b, true);
+        }
+        for ino in 1..=10 {
+            set_bit(&mut img[4 * BLOCK..5 * BLOCK], ino - 1, true);
+        }
+        set_bit(&mut img[4 * BLOCK..5 * BLOCK], 11, true);
+        set_bit(&mut img[4 * BLOCK..5 * BLOCK], 12, true);
+        put_inode(&mut img, 2, 0x41ED, BLOCK as u32, 2, 9);
+        put_inode(&mut img, 12, 0x81A4, 4, 1, 10);
+        put_inode(&mut img, 13, 0x81A4, 0, u16::MAX, 0);
+        img[10 * BLOCK..10 * BLOCK + 4].copy_from_slice(b"data");
+        let mut dir = [0u8; BLOCK];
+        let dot = 12usize;
+        let dotdot = 12usize;
+        let a = 12usize;
+        put_dirent(&mut dir, 0, dot, 2, b".", 2);
+        put_dirent(&mut dir, dot, dotdot, 2, b"..", 2);
+        put_dirent(&mut dir, dot + dotdot, a, 12, b"a", 1);
+        put_dirent(
+            &mut dir,
+            dot + dotdot + a,
+            BLOCK - (dot + dotdot + a),
+            13,
+            b"full",
+            1,
+        );
+        img[9 * BLOCK..10 * BLOCK].copy_from_slice(&dir);
+        img
+    }
+
+    #[test_case]
+    fn ext2_hard_link_shares_inode() {
+        serial_print!("test ext2_hard_link_shares_inode... ");
+        use crate::fs::{self, FsError};
+
+        assert!(fs::write_path(b"/hl-rfs", b"x") > 0);
+        assert_eq!(fs::link("/hl-rfs", "/hl-rfs2"), Err(FsError::NotSup));
+        assert!(!fs::exists("/hl-rfs2"));
+        assert_eq!(fs::link("/no-such-hl", "/hl-x"), Err(FsError::NoEnt));
+        assert!(fs::mkdir("/hl-dir").is_ok());
+        assert_eq!(fs::link("/hl-dir", "/hl-dir2"), Err(FsError::Perm));
+        assert_eq!(fs::link("/proc/uptime", "/hl-proc"), Err(FsError::Perm));
+        assert!(fs::unlink("/hl-rfs").is_ok());
+        assert!(fs::rmdir("/hl-dir").is_ok());
+
+        assert_eq!(mount_memory(tiny_ext2(false)), Ok(()));
+        let missing = fs::link("/nope", "/x");
+        let same = fs::link("/a", "/a");
+        let dir_before = fs::mkdir("/d");
+        let dir_link = fs::link("/d", "/d2");
+        let linked = fs::link("/a", "/b");
+        let nested = fs::link("/a", "/d/c");
+        let full = fs::link("/full", "/full2");
+        let ino_a = ino_of("/a");
+        let ino_b = ino_of("/b");
+        let ino_c = ino_of("/d/c");
+        let nlink = fs::nlink_of("/a");
+        let nroot = fs::nlink_of("/");
+        let mut small = [0u8; 4];
+        let nsmall = fs::read_at("/b", 0, &mut small);
+        let mode = fs::chmod("/a", 0o707).and_then(|_| fs::mode_of("/b").ok_or(FsError::Io));
+        let mut body = alloc::vec![b'C'; 4096];
+        let wrote = fs::write_canon("/d/c", &body);
+        let mut poison = alloc::vec![0u8; 4096];
+        poison[..3].copy_from_slice(b"ZZZ");
+        let poked = fs::page_cache_poke("/b", &poison);
+        let mut cached = alloc::vec![0u8; 4096];
+        let ncached = fs::read_at("/b", 0, &mut cached);
+        body.fill(b'D');
+        let rewrote = fs::write_canon("/a", &body);
+        let mut via_b = alloc::vec![0u8; 4096];
+        let nafter = fs::read_at("/b", 0, &mut via_b);
+        let mut via_a = alloc::vec![0u8; 4096];
+        let na = fs::read_at("/a", 0, &mut via_a);
+        let drop_a = fs::unlink("/a");
+        let a_gone = fs::exists("/a");
+        let still = fs::nlink_of("/d/c");
+        let mut kept = [0u8; 4];
+        let nkept = fs::read_at("/b", 0, &mut kept);
+        let drop_b = fs::unlink("/b");
+        let last = fs::nlink_of("/d/c");
+        let drop_c = fs::unlink("/d/c");
+        let c_gone = fs::exists("/d/c");
+        let full_left = fs::exists("/full2");
+        let full_n = fs::nlink_of("/full");
+        unmount_memory();
+
+        assert_eq!(mount_memory(tiny_ext2(true)), Ok(()));
+        let ro = fs::link("/a", "/b");
+        unmount_memory();
+
+        assert_eq!(missing, Err(FsError::NoEnt));
+        assert_eq!(same, Err(FsError::Exist));
+        assert!(dir_before.is_ok());
+        assert_eq!(dir_link, Err(FsError::Perm));
+        assert!(linked.is_ok());
+        assert!(nested.is_ok());
+        assert_eq!(full, Err(FsError::Mlink));
+        assert!(!full_left);
+        assert_eq!(full_n, u16::MAX as u64);
+        assert_eq!(ino_a, ino_b);
+        assert_eq!(ino_b, ino_c);
+        assert_eq!(nlink, 3);
+        assert_eq!(nroot, 3, "file link does not bump the directory");
+        assert_eq!(nsmall, 4);
+        assert_eq!(&small, b"data");
+        assert_eq!(mode, Ok(0o100707));
+        assert!(wrote.is_ok());
+        assert!(poked);
+        assert_eq!(ncached, 4096);
+        assert_eq!(&cached[..3], b"ZZZ");
+        assert!(rewrote.is_ok());
+        assert_eq!(nafter, 4096);
+        assert_eq!(via_b[0], b'D');
+        assert_eq!(na, 4096);
+        assert_eq!(via_a[0], b'D');
+        assert!(drop_a.is_ok());
+        assert!(!a_gone);
+        assert_eq!(still, 2);
+        assert_eq!(nkept, 4);
+        assert_eq!(&kept, b"DDDD");
+        assert!(drop_b.is_ok());
+        assert_eq!(last, 1);
+        assert!(drop_c.is_ok());
+        assert!(!c_gone);
+        assert_eq!(ro, Err(FsError::RoFs));
+        assert!(!mounted());
         serial_println!("[ok]");
     }
 }

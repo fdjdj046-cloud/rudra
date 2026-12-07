@@ -43,6 +43,10 @@ pub enum FsError {
     Io,
     /// Том смонтирован только на чтение (ext4).
     RoFs,
+    /// Жёсткая ссылка этому хранилищу не по силам (ramdisk).
+    NotSup,
+    /// `i_links_count` уже 65535.
+    Mlink,
 }
 
 /// Базовый образ ramdisk, собранный pack_rfs.py из rootfs при сборке ядра.
@@ -780,8 +784,9 @@ pub fn nlink_of(name: &str) -> u64 {
 /// Попадание читает из памяти, не идя на диск; промах по ровно 4 КиБ,
 /// прочитанным с устройства целиком, заполняет слот. Частичные головной
 /// и хвостовой куски читаются с устройства без кэширования. Запись файла
-/// (write_canon), unlink и rename слоты файла выкидывают: write-through
-/// живёт выше. Проверка записи ext2 идёт в блочный слой и этот кэш не видит.
+/// (write_canon), unlink и rename выкидывают слоты этого имени и, на ext2,
+/// всех остальных имён того же inode: жёсткая ссылка делит данные.
+/// Проверка записи ext2 идёт в блочный слой и этот кэш не видит.
 const PAGE_SLOTS: usize = 16;
 const PAGE_SZ: usize = 4096;
 
@@ -848,10 +853,30 @@ fn page_store(name: &str, page: u32, data: &[u8; PAGE_SZ], gen: u64) {
 }
 
 fn page_inval(name: &str) {
+    // Сначала inode, потом слоты: лок страниц не держим поверх ext2.
+    let ino = if ext2_on() {
+        crate::ext2::ino_of(name)
+    } else {
+        None
+    };
+    let cached: Vec<String> = with_page(|c| c.slots.iter().flatten().map(|s| s.name.clone()).collect());
+    let mut also = Vec::new();
+    if let Some(ino) = ino {
+        for n in &cached {
+            if n != name && crate::ext2::ino_of(n) == Some(ino) {
+                also.push(n.clone());
+            }
+        }
+    }
     with_page(|c| {
         c.gen = c.gen.wrapping_add(1);
         for slot in c.slots.iter_mut() {
-            if slot.as_ref().map(|s| s.name == name).unwrap_or(false) {
+            let drop_it = match slot {
+                Some(s) if s.name == name => true,
+                Some(s) => also.iter().any(|n| n == &s.name),
+                None => false,
+            };
+            if drop_it {
                 *slot = None;
             }
         }
@@ -859,7 +884,7 @@ fn page_inval(name: &str) {
 }
 
 #[cfg(test)]
-fn page_cache_poke(name: &str, data: &[u8]) -> bool {
+pub(crate) fn page_cache_poke(name: &str, data: &[u8]) -> bool {
     // Тестовый upsert страницы 0: правит существующий слот или занимает
     // свободный (круговой вытеснитель последнего).
     with_page(|c| {
@@ -1078,6 +1103,32 @@ pub fn rmdir(name: &str) -> Result<(), FsError> {
     } else {
         fs().rmdir(name)
     }
+}
+
+/// Жёсткая ссылка. На ext2 — второе имя того же inode. Каталог — `Perm`,
+/// потолок счётчика — `Mlink`, ext4 — `RoFs`. Ramdisk inode не хранит:
+/// существующий файл даёт `NotSup`, а не копию байтов.
+pub fn link(old: &str, new: &str) -> Result<(), FsError> {
+    if synth_children(new).is_some() || synth_body(new).is_some() {
+        return Err(FsError::Exist);
+    }
+    if synth_mut(old)
+        || synth_mut(new)
+        || synth_children(old).is_some()
+        || synth_body(old).is_some()
+    {
+        return Err(FsError::Perm);
+    }
+    if ext2_on() {
+        return crate::ext2::link(old, new);
+    }
+    if !fs().exists(old) {
+        return Err(FsError::NoEnt);
+    }
+    if fs().is_dir(old) {
+        return Err(FsError::Perm);
+    }
+    Err(FsError::NotSup)
 }
 
 pub fn unlink(name: &str) -> Result<(), FsError> {
