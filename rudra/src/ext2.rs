@@ -4363,4 +4363,55 @@ mod tests {
         assert!(!mounted());
         serial_println!("[ok]");
     }
+
+    #[test_case]
+    fn fcntl_sees_two_names_of_one_inode() {
+        serial_print!("test fcntl_sees_two_names_of_one_inode... ");
+        use crate::fs;
+        use crate::linux::{self, Fds, RecAns, RecLock};
+
+        fn held(name: &str) -> Fds {
+            Fds::new(alloc::vec![Some(linux::Fd::File {
+                name: alloc::string::String::from(name),
+                offset: 0,
+                accmode: 2,
+                append: false,
+                nonblock: false,
+                dirty: None,
+                ofd: linux::fresh_ofd(),
+            })])
+        }
+        fn wr(start: i64, len: i64) -> RecLock {
+            RecLock {
+                l_type: linux::F_WRLCK,
+                l_whence: 0,
+                l_start: start,
+                l_len: len,
+            }
+        }
+
+        assert_eq!(mount_memory(tiny_ext2(false)), Ok(()));
+        let linked = fs::link("/a", "/fc-h");
+        let ta = held("/a");
+        let tb = held("/fc-h");
+        let own_a = ta.lock_owner();
+        let own_b = tb.lock_owner();
+        let ex = linux::fcntl_record_in(&ta, 0, own_a, 1, false, &wr(0, 4));
+        let blocked = linux::fcntl_record_in(&tb, 0, own_b, 2, false, &wr(2, 2));
+        let same = linux::fcntl_record_in(&tb, 0, own_a, 1, false, &wr(4, 2));
+        let tc = held("/full");
+        let other = linux::fcntl_record_in(&tc, 0, tc.lock_owner(), 3, false, &wr(0, 4));
+        drop(ta);
+        drop(tb);
+        drop(tc);
+        unmount_memory();
+
+        assert_eq!(linked, Ok(()));
+        assert_eq!(ex, Ok(RecAns::Placed));
+        assert_eq!(blocked, Err(linux::EAGAIN));
+        assert_eq!(same, Ok(RecAns::Placed));
+        assert_eq!(other, Ok(RecAns::Placed));
+        assert!(!mounted());
+        serial_println!("[ok]");
+    }
 }
