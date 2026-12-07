@@ -57,6 +57,10 @@
 //! Без указателя смещения двигается позиция входа, с указателем — нет.
 //! Канал, сокет и каталог с указателем — `ESPIPE`. `O_APPEND` у файла-приёмника —
 //! `EINVAL`. Из каталога, канала и сокета байты не читаются.
+//! `splice` переносит байты, только если хотя бы один конец — канал.
+//! Файл и канал копируются в обе стороны, два разных канала — тоже.
+//! Сокет, консоль, каталог и epoll не копируются: `EINVAL`.
+//! `O_APPEND` у файла-приёмника — `EINVAL`. Длина 0 — успех до проверки флагов.
 //! `F_SETFL` хранит `O_APPEND` у файла и `O_NONBLOCK` у описания. Чужой бит —
 //! `EINVAL` до поиска fd. `O_APPEND` на канале, сокете, консоли, каталоге и
 //! epoll — `EINVAL`. Канал с `O_NONBLOCK` отдаёт `EAGAIN`, когда читать нечего
@@ -439,6 +443,10 @@ fn new_pipe(cloexec: bool, nonblock: bool) -> (u64, u64) {
 }
 
 fn pipe_read(id: usize, buf: &mut [u8]) -> u64 {
+    pipe_read_flags(id, buf, false)
+}
+
+fn pipe_read_flags(id: usize, buf: &mut [u8], force_nb: bool) -> u64 {
     if buf.is_empty() {
         return 0;
     }
@@ -453,9 +461,9 @@ fn pipe_read(id: usize, buf: &mut [u8]) -> u64 {
                         p.head = (p.head + 1) % PIPE_CAP;
                     }
                     p.len -= n;
-                    (n, p.writers, p.read_nb)
+                    (n, p.writers, p.read_nb || force_nb)
                 }
-                Some(p) => (0, p.writers, p.read_nb),
+                Some(p) => (0, p.writers, p.read_nb || force_nb),
                 None => return EPIPE,
             }
         };
@@ -476,6 +484,10 @@ fn pipe_read(id: usize, buf: &mut [u8]) -> u64 {
 }
 
 fn pipe_write(id: usize, buf: &[u8]) -> u64 {
+    pipe_write_flags(id, buf, false)
+}
+
+fn pipe_write_flags(id: usize, buf: &[u8], force_nb: bool) -> u64 {
     if buf.is_empty() {
         return 0;
     }
@@ -484,7 +496,7 @@ fn pipe_write(id: usize, buf: &[u8]) -> u64 {
         let (space, readers, nb) = {
             let mut pipes = PIPES.lock();
             match pipes.get_mut(id).and_then(|p| p.as_mut()) {
-                Some(p) => (PIPE_CAP - p.len, p.readers, p.write_nb),
+                Some(p) => (PIPE_CAP - p.len, p.readers, p.write_nb || force_nb),
                 None => return EPIPE,
             }
         };
@@ -513,6 +525,27 @@ fn pipe_write(id: usize, buf: &[u8]) -> u64 {
         }
     }
     done as u64
+}
+
+/// Вернуть байты в начало канала. Место есть, если их только что забрали
+/// и никто другой канал не заполнял: `splice` так откатывает короткую запись.
+fn pipe_unget(id: usize, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut pipes = PIPES.lock();
+    let Some(Some(p)) = pipes.get_mut(id) else {
+        return false;
+    };
+    if bytes.len() > PIPE_CAP - p.len {
+        return false;
+    }
+    for &b in bytes.iter().rev() {
+        p.head = (p.head + PIPE_CAP - 1) % PIPE_CAP;
+        p.ring[p.head] = b;
+        p.len += 1;
+    }
+    true
 }
 
 fn pipe_close_end(id: usize, writable: bool) {
@@ -761,6 +794,8 @@ pub fn dispatch(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, frame: *mut u64) ->
         18 => sys_pwrite(a1, a2, a3, a4),
         // sendfile64: (out, in, off*, count). NULL — двигать смещение входа.
         40 => sys_sendfile(a1, a2, a3, a4),
+        // splice: (in, off_in*, out, off_out*, len, flags). len 0 — успех до флагов.
+        275 => sys_splice(a1, a2, a3, a4, a5, a6),
         19 => sys_rwv(a1, a2, a3, false),
         20 => sys_rwv(a1, a2, a3, true),
         21 | 439 => {
@@ -3586,6 +3621,585 @@ fn sys_sendfile(out_fd: u64, in_fd: u64, off_ptr: u64, count: u64) -> u64 {
         }
     }
     n
+}
+
+const SPLICE_F_MOVE: u64 = 1;
+const SPLICE_F_NONBLOCK: u64 = 2;
+const SPLICE_F_MORE: u64 = 4;
+const SPLICE_F_GIFT: u64 = 8;
+const SPLICE_F_ALL: u64 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
+
+struct SpliceOut {
+    n: u64,
+    /// Новое явное смещение входа. `None` — указателя не было.
+    in_off: Option<i64>,
+    out_off: Option<i64>,
+}
+
+struct SpliceReq {
+    in_fd: u64,
+    off_in: Option<i64>,
+    out_fd: u64,
+    off_out: Option<i64>,
+    len: u64,
+    flags: u64,
+}
+
+enum SpliceAct {
+    Done(SpliceOut),
+    /// В канале-приёмнике нет места, ждать можно.
+    WaitRoom(usize),
+    /// В канале-источнике пусто, писатели живы, ждать можно.
+    WaitData(usize),
+    WritePipe {
+        bytes: Vec<u8>,
+        pipe: usize,
+        force_nb: bool,
+        in_fd: u64,
+        name: String,
+        pos: u64,
+        explicit: Option<i64>,
+    },
+    ReadPipe {
+        pipe: usize,
+        force_nb: bool,
+        out_fd: u64,
+        at: u64,
+        move_off: bool,
+        max_n: usize,
+        explicit: Option<i64>,
+    },
+    CopyPipes {
+        from: usize,
+        to: usize,
+        max_n: usize,
+    },
+}
+
+fn splice_flag_nb(flags: u64) -> bool {
+    flags & SPLICE_F_NONBLOCK != 0
+}
+
+fn splice_cap(len: u64, cap: usize) -> usize {
+    if cap == 0 || len > cap as u64 {
+        cap
+    } else {
+        len as usize
+    }
+}
+
+fn pipe_in_info(id: usize) -> Result<(usize, usize, bool), u64> {
+    let pipes = PIPES.lock();
+    match pipes.get(id).and_then(|p| p.as_ref()) {
+        Some(p) => Ok((p.len, p.writers, p.read_nb)),
+        None => Err(EPIPE),
+    }
+}
+
+fn pipe_out_info(id: usize) -> Result<(usize, usize, bool), u64> {
+    let pipes = PIPES.lock();
+    match pipes.get(id).and_then(|p| p.as_ref()) {
+        Some(p) => Ok((PIPE_CAP - p.len, p.readers, p.write_nb)),
+        None => Err(EPIPE),
+    }
+}
+
+fn await_pipe_room(id: usize) -> Result<(), u64> {
+    loop {
+        let (space, readers, nb) = pipe_out_info(id)?;
+        if readers == 0 {
+            return Err(EPIPE);
+        }
+        if space > 0 {
+            return Ok(());
+        }
+        if nb {
+            return Err(EAGAIN);
+        }
+        if crate::signal::pending_interrupts() && !crate::signal::keep_waiting() {
+            return Err(EINTR);
+        }
+        x86_64::instructions::hlt();
+    }
+}
+
+fn await_pipe_data(id: usize) -> Result<(), u64> {
+    loop {
+        let (len, writers, nb) = pipe_in_info(id)?;
+        if len > 0 || writers == 0 {
+            return Ok(());
+        }
+        if nb {
+            return Err(EAGAIN);
+        }
+        if crate::signal::pending_interrupts() && !crate::signal::keep_waiting() {
+            return Err(EINTR);
+        }
+        x86_64::instructions::hlt();
+    }
+}
+
+fn pipe_pull(id: usize, max_n: usize, force_nb: bool) -> Result<Vec<u8>, u64> {
+    if max_n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = alloc::vec![0u8; max_n];
+    let n = pipe_read_flags(id, &mut buf, force_nb);
+    if (n as i64) < 0 {
+        return Err(n);
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+/// Запись в файл по явной позиции. `move_off` сдвигает смещение fd, только
+/// если оно всё ещё равно `at`. Позиция за 1 МиБ — `EFBIG`, образ не заполняется.
+fn write_file_at(slot: &mut Fd, at: u64, bytes: &[u8], move_off: bool) -> Result<usize, u64> {
+    let name = match slot {
+        Fd::File { name, accmode, .. } if *accmode != 0 => name.clone(),
+        _ => return Err(EBADF),
+    };
+    if at >= DIRTY_CAP as u64 {
+        return Err(EFBIG);
+    }
+    let Fd::File { dirty, offset, .. } = slot else {
+        return Err(EBADF);
+    };
+    if let Err(e) = seed_dirty(&name, dirty) {
+        return Err(e);
+    }
+    let data = dirty.as_mut().unwrap();
+    let pos = at as usize;
+    let n = bytes.len().min(DIRTY_CAP - pos);
+    if n == 0 {
+        return Err(EFBIG);
+    }
+    let end = pos + n;
+    if data.len() < end {
+        data.resize(end, 0);
+    }
+    data[pos..end].copy_from_slice(&bytes[..n]);
+    if move_off && *offset == at {
+        *offset += n as u64;
+    }
+    Ok(n)
+}
+
+fn splice_end_pipe(slot: &Fd) -> Option<usize> {
+    match slot {
+        Fd::Pipe { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
+fn splice_readable(slot: &Fd) -> bool {
+    match slot {
+        Fd::Pipe { writable, .. } | Fd::Console { writable, .. } => !*writable,
+        Fd::File { accmode, .. } => *accmode != 1,
+        Fd::Dir { .. } | Fd::Epoll { .. } => true,
+        Fd::Udp { .. } | Fd::Tcp { .. } | Fd::Udp6 { .. } | Fd::Tcp6 { .. } | Fd::Nl { .. } => true,
+    }
+}
+
+fn splice_writable(slot: &Fd) -> bool {
+    match slot {
+        Fd::Pipe { writable, .. } | Fd::Console { writable, .. } => *writable,
+        Fd::File { accmode, .. } => *accmode != 0,
+        Fd::Udp { .. } | Fd::Tcp { .. } | Fd::Udp6 { .. } | Fd::Tcp6 { .. } | Fd::Nl { .. } => true,
+        Fd::Dir { .. } | Fd::Epoll { .. } => false,
+    }
+}
+
+fn splice_is_file(slot: &Fd) -> bool {
+    matches!(slot, Fd::File { .. })
+}
+
+/// Один шаг без ожидания. Канал здесь только смотрим: `hlt` снаружи.
+fn splice_decide(fds: &Fds, req: &SpliceReq) -> Result<SpliceAct, u64> {
+    let inn = fds.get(req.in_fd as usize).and_then(|s| s.as_ref()).ok_or(EBADF)?;
+    let out = fds.get(req.out_fd as usize).and_then(|s| s.as_ref()).ok_or(EBADF)?;
+    let in_pipe = splice_end_pipe(inn);
+    let out_pipe = splice_end_pipe(out);
+    if in_pipe.is_some() && req.off_in.is_some() {
+        return Err(ESPIPE);
+    }
+    if out_pipe.is_some() && req.off_out.is_some() {
+        return Err(ESPIPE);
+    }
+    if !splice_readable(inn) || !splice_writable(out) {
+        return Err(EBADF);
+    }
+    let zero = SpliceOut {
+        n: 0,
+        in_off: req.off_in,
+        out_off: req.off_out,
+    };
+    match (in_pipe, out_pipe) {
+        (Some(ip), Some(op)) => {
+            if ip == op {
+                return Err(EINVAL);
+            }
+            let (have, writers, read_nb) = pipe_in_info(ip)?;
+            let (space, readers, write_nb) = pipe_out_info(op)?;
+            if readers == 0 {
+                return Err(EPIPE);
+            }
+            let force = splice_flag_nb(req.flags) || read_nb || write_nb;
+            if have == 0 {
+                if writers == 0 {
+                    return Ok(SpliceAct::Done(SpliceOut {
+                        n: 0,
+                        in_off: None,
+                        out_off: None,
+                    }));
+                }
+                if force {
+                    return Err(EAGAIN);
+                }
+                return Ok(SpliceAct::WaitData(ip));
+            }
+            if space == 0 {
+                if force {
+                    return Err(EAGAIN);
+                }
+                return Ok(SpliceAct::WaitRoom(op));
+            }
+            Ok(SpliceAct::CopyPipes {
+                from: ip,
+                to: op,
+                max_n: splice_cap(req.len, have.min(space)),
+            })
+        }
+        (Some(ip), None) => {
+            if !splice_is_file(out) {
+                return Err(EINVAL);
+            }
+            let (fd_off, append) = match out {
+                Fd::File { offset, append, .. } => (*offset, *append),
+                _ => return Err(EINVAL),
+            };
+            if append {
+                return Err(EINVAL);
+            }
+            let at = match req.off_out {
+                Some(p) => p,
+                None if fd_off > i64::MAX as u64 => return Err(EINVAL),
+                None => fd_off as i64,
+            };
+            send_range_ok(at, req.len)?;
+            let (have, writers, read_nb) = pipe_in_info(ip)?;
+            let force = splice_flag_nb(req.flags) || read_nb;
+            if have == 0 {
+                if writers == 0 {
+                    return Ok(SpliceAct::Done(SpliceOut {
+                        n: 0,
+                        in_off: None,
+                        out_off: req.off_out,
+                    }));
+                }
+                if force {
+                    return Err(EAGAIN);
+                }
+                return Ok(SpliceAct::WaitData(ip));
+            }
+            if at as u64 >= DIRTY_CAP as u64 {
+                return Err(EFBIG);
+            }
+            let room = DIRTY_CAP - at as usize;
+            Ok(SpliceAct::ReadPipe {
+                pipe: ip,
+                force_nb: force,
+                out_fd: req.out_fd,
+                at: at as u64,
+                move_off: req.off_out.is_none(),
+                max_n: splice_cap(req.len, have.min(room).min(PIPE_CAP)),
+                explicit: req.off_out,
+            })
+        }
+        (None, Some(op)) => {
+            if !splice_is_file(inn) {
+                return Err(EINVAL);
+            }
+            let (name, fd_off, dirty) = match inn {
+                Fd::File { name, offset, dirty, .. } => (name, *offset, dirty),
+                _ => return Err(EINVAL),
+            };
+            let pos = match req.off_in {
+                Some(p) => p,
+                None if fd_off > i64::MAX as u64 => return Err(EINVAL),
+                None => fd_off as i64,
+            };
+            send_range_ok(pos, req.len)?;
+            let (space, readers, write_nb) = pipe_out_info(op)?;
+            if readers == 0 {
+                return Err(EPIPE);
+            }
+            let force = splice_flag_nb(req.flags) || write_nb;
+            if space == 0 {
+                if force {
+                    return Err(EAGAIN);
+                }
+                return Ok(SpliceAct::WaitRoom(op));
+            }
+            let want = splice_cap(req.len, space.min(DIRTY_CAP));
+            let bytes = send_file_slice(name, dirty, pos as u64, want as u64);
+            if bytes.is_empty() {
+                return Ok(SpliceAct::Done(zero));
+            }
+            Ok(SpliceAct::WritePipe {
+                bytes,
+                pipe: op,
+                force_nb: force,
+                in_fd: req.in_fd,
+                name: name.clone(),
+                pos: pos as u64,
+                explicit: req.off_in,
+            })
+        }
+        (None, None) => Err(EINVAL),
+    }
+}
+
+fn splice_drive(
+    mut with_fds: impl FnMut(&mut dyn FnMut(&mut Fds)),
+    req: SpliceReq,
+) -> Result<SpliceOut, u64> {
+    loop {
+        let mut act = None;
+        with_fds(&mut |fds| {
+            act = Some(splice_decide(fds, &req));
+        });
+        match act.ok_or(EBADF)? {
+            Err(e) => return Err(e),
+            Ok(SpliceAct::Done(done)) => return Ok(done),
+            Ok(SpliceAct::WaitRoom(id)) => await_pipe_room(id)?,
+            Ok(SpliceAct::WaitData(id)) => await_pipe_data(id)?,
+            Ok(SpliceAct::WritePipe {
+                bytes,
+                pipe,
+                force_nb,
+                in_fd,
+                name,
+                pos,
+                explicit,
+            }) => {
+                let n = pipe_write_flags(pipe, &bytes, force_nb);
+                if (n as i64) < 0 {
+                    return Err(n);
+                }
+                if explicit.is_none() && n > 0 {
+                    with_fds(&mut |fds| {
+                        bump_send_offset(fds, in_fd, &name, pos, n as usize);
+                    });
+                }
+                let in_off = match explicit {
+                    Some(b) if n > 0 => Some(b + n as i64),
+                    Some(b) => Some(b),
+                    None => None,
+                };
+                return Ok(SpliceOut {
+                    n,
+                    in_off,
+                    out_off: None,
+                });
+            }
+            Ok(SpliceAct::ReadPipe {
+                pipe,
+                force_nb,
+                out_fd,
+                at,
+                move_off,
+                max_n,
+                explicit,
+            }) => {
+                let pulled = pipe_pull(pipe, max_n, force_nb)?;
+                if pulled.is_empty() {
+                    return Ok(SpliceOut {
+                        n: 0,
+                        in_off: None,
+                        out_off: explicit,
+                    });
+                }
+                let mut stored = Err(EBADF);
+                with_fds(&mut |fds| {
+                    stored = match fds.get_mut(out_fd as usize).and_then(|s| s.as_mut()) {
+                        Some(slot) => write_file_at(slot, at, &pulled, move_off),
+                        None => Err(EBADF),
+                    };
+                });
+                match stored {
+                    Err(e) => {
+                        let _ = pipe_unget(pipe, &pulled);
+                        return Err(e);
+                    }
+                    Ok(n) => {
+                        if n < pulled.len() {
+                            let _ = pipe_unget(pipe, &pulled[n..]);
+                        }
+                        return Ok(SpliceOut {
+                            n: n as u64,
+                            in_off: None,
+                            out_off: explicit.map(|b| b + n as i64),
+                        });
+                    }
+                }
+            }
+            Ok(SpliceAct::CopyPipes { from, to, max_n }) => {
+                let pulled = pipe_pull(from, max_n, true)?;
+                if pulled.is_empty() {
+                    return Ok(SpliceOut {
+                        n: 0,
+                        in_off: None,
+                        out_off: None,
+                    });
+                }
+                let n = pipe_write_flags(to, &pulled, true);
+                if (n as i64) < 0 {
+                    let _ = pipe_unget(from, &pulled);
+                    return Err(n);
+                }
+                if (n as usize) < pulled.len() {
+                    let _ = pipe_unget(from, &pulled[n as usize..]);
+                }
+                return Ok(SpliceOut {
+                    n,
+                    in_off: None,
+                    out_off: None,
+                });
+            }
+        }
+    }
+}
+
+/// `splice` по уже взятой таблице. Длина 0 — успех до флагов и до fd.
+/// Замки не смотрятся. Канал может ждать уже после того, как таблица отпущена:
+/// этот помощник сам не держит спинлок задачи.
+#[cfg(test)]
+pub(crate) fn splice_fds(
+    tables: &mut [&mut Fds],
+    in_which: usize,
+    in_fd: u64,
+    mut off_in: Option<&mut i64>,
+    out_which: usize,
+    out_fd: u64,
+    mut off_out: Option<&mut i64>,
+    len: u64,
+    flags: u64,
+) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    if flags & !SPLICE_F_ALL != 0 {
+        return EINVAL;
+    }
+    if in_which != out_which {
+        return EBADF;
+    }
+    let Some(table) = tables.get_mut(in_which) else {
+        return EBADF;
+    };
+    let req = SpliceReq {
+        in_fd,
+        off_in: off_in.as_deref().copied(),
+        out_fd,
+        off_out: off_out.as_deref().copied(),
+        len,
+        flags,
+    };
+    match splice_drive(|cb| cb(*table), req) {
+        Err(e) => e,
+        Ok(done) => {
+            if let (Some(slot), Some(pos)) = (off_in.as_mut(), done.in_off) {
+                **slot = pos;
+            }
+            if let (Some(slot), Some(pos)) = (off_out.as_mut(), done.out_off) {
+                **slot = pos;
+            }
+            done.n
+        }
+    }
+}
+
+/// Системный вызов 275. Длина 0 — 0 ещё до флагов и до задачи. Чужой флаг —
+/// `EINVAL` до задачи. Указатель у канала — `ESPIPE` до чтения этого указателя.
+fn sys_splice(in_fd: u64, off_in_ptr: u64, out_fd: u64, off_out_ptr: u64, len: u64, flags: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    if flags & !SPLICE_F_ALL != 0 {
+        return EINVAL;
+    }
+    let Some(mine) = task::with_current_task(|t| t.fds.clone()) else {
+        return EPERM;
+    };
+    let peeked = {
+        let guard = mine.lock();
+        match guard.get(in_fd as usize).and_then(|s| s.as_ref()) {
+            None => Err(EBADF),
+            Some(inn) => match guard.get(out_fd as usize).and_then(|s| s.as_ref()) {
+                None => Err(EBADF),
+                Some(out) => {
+                    if matches!(inn, Fd::Pipe { .. }) && off_in_ptr != 0 {
+                        Err(ESPIPE)
+                    } else if matches!(out, Fd::Pipe { .. }) && off_out_ptr != 0 {
+                        Err(ESPIPE)
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        }
+    };
+    if let Err(e) = peeked {
+        return e;
+    }
+    let mut off_in = None;
+    let mut off_out = None;
+    if off_out_ptr != 0 {
+        let mut raw = [0u8; 8];
+        if !u_read(off_out_ptr, &mut raw) {
+            return EFAULT;
+        }
+        off_out = Some(i64::from_le_bytes(raw));
+    }
+    if off_in_ptr != 0 {
+        let mut raw = [0u8; 8];
+        if !u_read(off_in_ptr, &mut raw) {
+            return EFAULT;
+        }
+        off_in = Some(i64::from_le_bytes(raw));
+    }
+    let req = SpliceReq {
+        in_fd,
+        off_in,
+        out_fd,
+        off_out,
+        len,
+        flags,
+    };
+    let done = splice_drive(
+        |cb| {
+            let mut guard = mine.lock();
+            cb(&mut *guard);
+        },
+        req,
+    );
+    match done {
+        Err(e) => e,
+        Ok(done) => {
+            if let Some(pos) = done.out_off {
+                if off_out_ptr != 0 && !u_write(off_out_ptr, &pos.to_le_bytes()) {
+                    return EFAULT;
+                }
+            }
+            if let Some(pos) = done.in_off {
+                if off_in_ptr != 0 && !u_write(off_in_ptr, &pos.to_le_bytes()) {
+                    return EFAULT;
+                }
+            }
+            done.n
+        }
+    }
 }
 
 fn sys_rwv(fd: u64, iov: u64, iovcnt: u64, write: bool) -> u64 {
@@ -7665,6 +8279,303 @@ mod tests {
         assert_eq!(no_read, EINVAL);
         assert_eq!(closed_c, 0);
         assert_eq!(closed_b, 0);
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn splice_rejects_len_flags_and_two_files() {
+        crate::serial_print!("test splice_rejects_len_flags_and_two_files... ");
+        let len0 = sys_splice(0, 0, 0, 0, 0, 0x10);
+        let bad = sys_splice(0, 0, 0, 0, 1, 0x10);
+        let no_task = sys_splice(0, 0, 0, 0, 1, 0);
+        let mut fds = Fds::new(alloc::vec![
+            Some(file_at("/sp-a", 2, 0)),
+            Some(file_at("/sp-ro", 0, 0)),
+            Some(file_at("/sp-wo", 1, 0)),
+        ]);
+        let len0_fds = splice_fds(&mut [&mut fds], 0, 9, None, 0, 9, None, 0, 0x10);
+        let two = splice_fds(&mut [&mut fds], 0, 0, None, 0, 0, None, 4, 0);
+        let rdonly = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 4, 0);
+        let wronly = splice_fds(&mut [&mut fds], 0, 2, None, 0, 0, None, 4, 0);
+        let missing_in = splice_fds(&mut [&mut fds], 0, 9, None, 0, 0, None, 4, 0);
+        let missing_out = splice_fds(&mut [&mut fds], 0, 0, None, 0, 9, None, 4, 0);
+        drop(fds);
+        assert_eq!(len0, 0);
+        assert_eq!(bad, EINVAL);
+        assert_eq!(no_task, EPERM);
+        assert_eq!(len0_fds, 0);
+        assert_eq!(two, EINVAL);
+        assert_eq!(rdonly, EBADF);
+        assert_eq!(wronly, EBADF);
+        assert_eq!(missing_in, EBADF);
+        assert_eq!(missing_out, EBADF);
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn splice_copies_a_file_through_a_pipe() {
+        crate::serial_print!("test splice_copies_a_file_through_a_pipe... ");
+        let id = push_test_pipe(false, false);
+        let wrote = crate::fs::write_canon("/sp-in", b"abcdef");
+        let mut fds = Fds::new(alloc::vec![
+            Some(file_at("/sp-in", 2, 0)),
+            Some(Fd::Pipe { id, writable: true }),
+            Some(Fd::Pipe { id, writable: false }),
+            Some(file_at("/sp-out", 2, 0)),
+        ]);
+        let hints = SPLICE_F_MOVE | SPLICE_F_MORE | SPLICE_F_GIFT;
+        let n = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 4, hints);
+        let off_in = fd_off(&fds, 0);
+        let mut at_in = 4i64;
+        let n2 = splice_fds(&mut [&mut fds], 0, 0, Some(&mut at_in), 0, 1, None, 2, 0);
+        let off_in2 = fd_off(&fds, 0);
+        let n3 = splice_fds(&mut [&mut fds], 0, 2, None, 0, 3, None, 4, 0);
+        let off_out = fd_off(&fds, 3);
+        let mut at_out = 4i64;
+        let n4 = splice_fds(&mut [&mut fds], 0, 2, None, 0, 3, Some(&mut at_out), 2, 0);
+        let off_out2 = fd_off(&fds, 3);
+        let dirty = fd_bytes(&fds, 3);
+        let mut stay = 6i64;
+        let eof = splice_fds(&mut [&mut fds], 0, 0, Some(&mut stay), 0, 1, None, 2, 0);
+        let out_fd = fds[3].take().unwrap();
+        let closed = finish_close(out_fd, 3, 0);
+        let stored = crate::fs::read_canon("/sp-out");
+        let read_end = fds[2].take().unwrap();
+        let write_end = fds[1].take().unwrap();
+        let _ = finish_close(read_end, 2, 0);
+        let _ = finish_close(write_end, 1, 0);
+        drop(fds);
+        assert_eq!(wrote, Ok(6));
+        assert_eq!(n, 4);
+        assert_eq!(off_in, 4);
+        assert_eq!(n2, 2);
+        assert_eq!(at_in, 6);
+        assert_eq!(off_in2, 4);
+        assert_eq!(n3, 4);
+        assert_eq!(off_out, 4);
+        assert_eq!(n4, 2);
+        assert_eq!(at_out, 6);
+        assert_eq!(off_out2, 4);
+        assert_eq!(dirty, b"abcdef");
+        assert_eq!(eof, 0);
+        assert_eq!(stay, 6);
+        assert_eq!(closed, 0);
+        assert_eq!(stored.as_deref(), Some(&b"abcdef"[..]));
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn splice_rejects_append_offset_and_the_same_pipe() {
+        crate::serial_print!("test splice_rejects_append_offset_and_the_same_pipe... ");
+        let id = push_test_pipe(true, false);
+        let wrote = crate::fs::write_canon("/sp-src", b"pq");
+        let mut fds = Fds::new(alloc::vec![
+            Some(file_at("/sp-src", 2, 0)),
+            Some(Fd::Pipe { id, writable: true }),
+            Some(Fd::Pipe { id, writable: false }),
+            Some(file_append("/sp-app")),
+            Some(file_at("/sp-dst", 2, 0)),
+            Some(file_at("/sp-ro2", 0, 0)),
+            Some(file_at("/sp-wo2", 1, 0)),
+        ]);
+        let n = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 2, 0);
+        let off = fd_off(&fds, 0);
+        let mut bad_in = -1i64;
+        let espipe_in = splice_fds(&mut [&mut fds], 0, 2, Some(&mut bad_in), 0, 4, None, 1, 0);
+        let mut bad_out = -1i64;
+        let espipe_out = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, Some(&mut bad_out), 1, 0);
+        let append = splice_fds(&mut [&mut fds], 0, 2, None, 0, 3, None, 2, 0);
+        let same = splice_fds(&mut [&mut fds], 0, 2, None, 0, 1, None, 1, 0);
+        let mut neg_at = -1i64;
+        let neg = splice_fds(&mut [&mut fds], 0, 2, None, 0, 4, Some(&mut neg_at), 2, 0);
+        let huge = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 1 << 63, 0);
+        let off_huge = fd_off(&fds, 0);
+        let mut overflow_at = i64::MAX;
+        let overflow = splice_fds(
+            &mut [&mut fds],
+            0,
+            0,
+            Some(&mut overflow_at),
+            0,
+            1,
+            None,
+            2,
+            0,
+        );
+        let rdonly = splice_fds(&mut [&mut fds], 0, 2, None, 0, 5, None, 1, 0);
+        let wronly = splice_fds(&mut [&mut fds], 0, 6, None, 0, 1, None, 1, 0);
+        let two = splice_fds(&mut [&mut fds], 0, 0, None, 0, 4, None, 1, 0);
+        let mut got = [0u8; 2];
+        let still = pipe_read(id, &mut got);
+        let again = splice_fds(&mut [&mut fds], 0, 2, None, 0, 4, None, 1, 0);
+        let read_end = fds[2].take().unwrap();
+        let closed_r = finish_close(read_end, 2, 0);
+        let epipe = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 1, 0);
+        let write_end = fds[1].take().unwrap();
+        let closed_w = finish_close(write_end, 1, 0);
+        drop(fds);
+        assert_eq!(wrote, Ok(2));
+        assert_eq!(n, 2);
+        assert_eq!(off, 2);
+        assert_eq!(espipe_in, ESPIPE);
+        assert_eq!(bad_in, -1);
+        assert_eq!(espipe_out, ESPIPE);
+        assert_eq!(bad_out, -1);
+        assert_eq!(append, EINVAL);
+        assert_eq!(same, EINVAL);
+        assert_eq!(neg, EINVAL);
+        assert_eq!(neg_at, -1);
+        assert_eq!(huge, EINVAL);
+        assert_eq!(off_huge, 2);
+        assert_eq!(overflow, EINVAL);
+        assert_eq!(overflow_at, i64::MAX);
+        assert_eq!(rdonly, EBADF);
+        assert_eq!(wronly, EBADF);
+        assert_eq!(two, EINVAL);
+        assert_eq!(still, 2);
+        assert_eq!(&got, b"pq");
+        assert_eq!(again, EAGAIN);
+        assert_eq!(closed_r, 0);
+        assert_eq!(epipe, EPIPE);
+        assert_eq!(closed_w, 0);
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn splice_copies_one_pipe_into_another() {
+        crate::serial_print!("test splice_copies_one_pipe_into_another... ");
+        let a = push_test_pipe(true, true);
+        let b = push_test_pipe(true, true);
+        let primed = pipe_write(a, b"xyz");
+        let mut fds = Fds::new(alloc::vec![
+            Some(Fd::Pipe { id: a, writable: false }),
+            Some(Fd::Pipe { id: b, writable: true }),
+            Some(Fd::Pipe { id: b, writable: false }),
+            Some(Fd::Pipe { id: a, writable: true }),
+        ]);
+        let n = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 2, 0);
+        let huge = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 1 << 63, 0);
+        let mut xy = [0u8; 2];
+        let rn = pipe_read(b, &mut xy);
+        let mut zee = [0u8; 1];
+        let rn2 = pipe_read(b, &mut zee);
+        let again = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 4, 0);
+        let same = splice_fds(&mut [&mut fds], 0, 0, None, 0, 3, None, 1, 0);
+        let mut bad = 7i64;
+        let espipe = splice_fds(&mut [&mut fds], 0, 0, Some(&mut bad), 0, 1, None, 1, 0);
+        let read_b = fds[2].take().unwrap();
+        let closed_rb = finish_close(read_b, 2, 0);
+        let epipe = splice_fds(&mut [&mut fds], 0, 0, None, 0, 1, None, 1, 0);
+        for slot in [0usize, 1, 3] {
+            if let Some(obj) = fds[slot].take() {
+                let _ = finish_close(obj, slot as u64, 0);
+            }
+        }
+        drop(fds);
+        assert_eq!(primed, 3);
+        assert_eq!(n, 2);
+        assert_eq!(huge, 1);
+        assert_eq!(rn, 2);
+        assert_eq!(&xy, b"xy");
+        assert_eq!(rn2, 1);
+        assert_eq!(zee[0], b'z');
+        assert_eq!(again, EAGAIN);
+        assert_eq!(same, EINVAL);
+        assert_eq!(espipe, ESPIPE);
+        assert_eq!(bad, 7);
+        assert_eq!(closed_rb, 0);
+        assert_eq!(epipe, EPIPE);
+        crate::serial_println!("[ok]");
+    }
+
+    #[test_case]
+    fn splice_rejects_a_socket_console_and_directory() {
+        crate::serial_print!("test splice_rejects_a_socket_console_and_directory... ");
+        let id = push_test_pipe(true, true);
+        let primed = pipe_write(id, b"xy");
+        let wrote = crate::fs::write_canon("/sp-full", b"ab");
+        let uid = crate::net::udp_open(false);
+        let udp_ok = uid.is_ok();
+        let ep = epoll_alloc();
+        let ep_ok = ep.is_ok();
+        let mut to_udp = 0u64;
+        let mut to_con = 0u64;
+        let mut from_con = 0u64;
+        let mut from_dir = 0u64;
+        let mut to_dir = 0u64;
+        let mut to_ep = 0u64;
+        let mut from_ep = 0u64;
+        let mut from_udp = 0u64;
+        let mut big = 0u64;
+        let mut eof = 1u64;
+        let mut full = 0u64;
+        let mut off_full = 1u64;
+        let mut got = [0u8; 2];
+        let mut rn = 0u64;
+        if let (Ok(udp), Ok(epid)) = (uid, ep) {
+            let mut fds = Fds::new(alloc::vec![
+                Some(Fd::Pipe { id, writable: false }),
+                Some(Fd::Pipe { id, writable: true }),
+                Some(Fd::Udp { id: udp }),
+                Some(Fd::console(true)),
+                Some(Fd::console(false)),
+                Some(Fd::Dir {
+                    prefix: "/".into(),
+                    idx: 0,
+                    nonblock: false,
+                    ofd: fresh_ofd(),
+                }),
+                Some(Fd::Epoll { id: epid }),
+                Some(file_at("/sp-big", 2, DIRTY_CAP as u64)),
+                Some(file_at("/sp-empty", 2, 0)),
+                Some(file_at("/sp-full", 2, 0)),
+            ]);
+            to_udp = splice_fds(&mut [&mut fds], 0, 0, None, 0, 2, None, 2, 0);
+            to_con = splice_fds(&mut [&mut fds], 0, 0, None, 0, 3, None, 2, 0);
+            from_con = splice_fds(&mut [&mut fds], 0, 4, None, 0, 1, None, 2, 0);
+            from_dir = splice_fds(&mut [&mut fds], 0, 5, None, 0, 1, None, 2, 0);
+            to_dir = splice_fds(&mut [&mut fds], 0, 0, None, 0, 5, None, 2, 0);
+            to_ep = splice_fds(&mut [&mut fds], 0, 0, None, 0, 6, None, 2, 0);
+            from_ep = splice_fds(&mut [&mut fds], 0, 6, None, 0, 1, None, 2, 0);
+            from_udp = splice_fds(&mut [&mut fds], 0, 2, None, 0, 1, None, 2, 0);
+            big = splice_fds(&mut [&mut fds], 0, 0, None, 0, 7, None, 2, 0);
+            eof = splice_fds(&mut [&mut fds], 0, 8, None, 0, 1, None, 2, 0);
+            rn = pipe_read(id, &mut got);
+            {
+                let mut pipes = PIPES.lock();
+                pipes[id].as_mut().unwrap().len = PIPE_CAP;
+            }
+            full = splice_fds(&mut [&mut fds], 0, 9, None, 0, 1, None, 2, 0);
+            off_full = fd_off(&fds, 9);
+            {
+                let mut pipes = PIPES.lock();
+                pipes[id].as_mut().unwrap().len = 0;
+            }
+            for slot in 0..fds.len() {
+                if let Some(obj) = fds[slot].take() {
+                    let _ = finish_close(obj, slot as u64, 0);
+                }
+            }
+            drop(fds);
+        }
+        assert!(udp_ok);
+        assert!(ep_ok);
+        assert_eq!(primed, 2);
+        assert_eq!(wrote, Ok(2));
+        assert_eq!(to_udp, EINVAL);
+        assert_eq!(to_con, EINVAL);
+        assert_eq!(from_con, EINVAL);
+        assert_eq!(from_dir, EINVAL);
+        assert_eq!(to_dir, EBADF);
+        assert_eq!(to_ep, EBADF);
+        assert_eq!(from_ep, EINVAL);
+        assert_eq!(from_udp, EINVAL);
+        assert_eq!(big, EFBIG);
+        assert_eq!(eof, 0);
+        assert_eq!(rn, 2);
+        assert_eq!(&got, b"xy");
+        assert_eq!(full, EAGAIN);
+        assert_eq!(off_full, 0);
         crate::serial_println!("[ok]");
     }
 }
